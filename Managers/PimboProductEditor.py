@@ -416,6 +416,16 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
             if button.get_attribute(name) is not None
         )
 
+    def _save_is_settled(self) -> bool:
+        """A disabled Save while a request is running is not a completed Save."""
+        button = self.save_button()
+        if button is None or self.is_dirty():
+            return False
+        if any(button.get_attribute(name) == "true" for name in ("aria-busy", "data-loading")):
+            return False
+        return not self._displayed(button.find_elements(
+            By.CSS_SELECTOR, ".animate-spin,[aria-busy='true'],[data-loading='true']"))
+
     def assert_draft(self, expected_code: str = "") -> tuple[int | None, str]:
         self.wait_ready()
         actual_code = self.external_id()
@@ -433,13 +443,14 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
             )
         return version, actual_code
 
-    def begin(self, product_code: str) -> PimPreparationResult:
+    def begin(self, product_code: str, *, capture_content: bool = True) -> PimPreparationResult:
+        """Guard a Draft edit; scoped copiers can supply their own field snapshot."""
         self._assert_bound_product()
         product_id = self.product_id
         if not product_id:
             raise PimAutomationError("No PIMBO product is open")
         try:
-            version, _ = self.assert_draft(product_code)
+            version, actual_code = self.assert_draft(product_code)
             if self.product_id != product_id:
                 raise PimAutomationError("PIMBO product changed during preparation checks")
             self._bound_product_id = product_id
@@ -451,7 +462,8 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
             self._size_table_upload_changed = False
             self._size_table_upload_error = ""
             self._size_table_expected_sources = None
-            initial_fields = self.capture_field_state()
+            initial_fields = self.capture_field_state() if capture_content else {
+                "status": "Draft", "external_id": actual_code}
             self._assert_bound_product()
             return PimPreparationResult(
                 product_code=product_code,
@@ -530,9 +542,14 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
         }
 
     def open_section(self, section: str) -> None:
+        self._assert_bound_product()
         desired = self.SECTION_VALUES.get(section.casefold(), section.casefold())
         selects = self._displayed(self.driver.find_elements(By.CSS_SELECTOR, "main select"))
         for select_element in selects:
+            if select_element.get_attribute("value") == desired:
+                self._wait_until(lambda: self._section_is_ready(desired),
+                                 f"PIMBO section {section!r} did not open", 5.0)
+                return
             options = select_element.find_elements(By.TAG_NAME, "option")
             values = {str(option.get_attribute("value") or "") for option in options}
             if desired in values:
@@ -561,7 +578,8 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
         )
         if not tabs:
             raise PimAutomationError(f"PIMBO section {section!r} was not found")
-        self._click(tabs[0])
+        if tabs[0].get_attribute("aria-selected") != "true" and tabs[0].get_attribute("data-state") != "active":
+            self._click(tabs[0])
         self._wait_until(
             lambda: self._section_is_ready(desired),
             f"PIMBO section {section!r} did not open",
@@ -762,10 +780,10 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
             "HugeRTE Source Code textarea was not found",
         )
         self._assert_bound_product()
-        field.send_keys(Keys.CONTROL, "a")
-        field.send_keys(Keys.BACKSPACE)
-        if value:
-            field.send_keys(value)
+        # Update the source dialog's textarea in one input event. WebDriver
+        # typing emits key events for every character of every translation.
+        # The dialog's Save still applies HTML through HugeRTE and React.
+        self._set_input_value(field, value)
         if field.get_attribute("value") != value:
             raise PimAutomationError("HugeRTE Source Code textarea did not retain the complete HTML")
         save = self._wait_until(
@@ -1371,6 +1389,12 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
     def _replace_geometry_images(self, paths: Iterable[str]) -> int:
         return self._replace_table_images(paths, "geometry")
 
+    def geometry_image_sources(self) -> tuple[str, ...]:
+        """Read the exact attached Geometry URLs without touching product photos."""
+        self._assert_bound_product()
+        self.open_section("general")
+        return tuple(card.get("src", "") for card in self._geometry_image_cards())
+
     def _replace_table_images(self, paths: Iterable[str], group: str) -> int:
         label = "geometry" if group == "geometry" else "size table"
         prefix = "_geometry" if group == "geometry" else "_size_table"
@@ -1436,14 +1460,15 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
             setattr(self, prefix + "_upload_error", str(error))
             raise
 
-    def _verify_saved_tables(self) -> None:
+    def _verify_saved_tables(self, *, reload: bool = True) -> None:
         expected = (("geometry", self._geometry_expected_sources, self._geometry_image_cards),
                     ("size table", self._size_table_expected_sources, self._size_table_image_cards))
         if not any(sources is not None for _, sources, _ in expected):
             return
         self._assert_bound_product()
-        self.driver.refresh()
-        self.wait_ready()
+        if reload:
+            self.driver.refresh()
+            self.wait_ready()
         self._assert_bound_product()
         self.open_section("general")
         for label, sources, cards_now in expected:
@@ -2738,7 +2763,7 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
             return replace(result, status=PimPreparationStatus.FAILED,
                 failed_stage="publish_products", error=str(error), final_url=self.driver.current_url)
 
-    def save_and_verify(self, result: PimPreparationResult) -> PimPreparationResult:
+    def save_and_verify(self, result: PimPreparationResult, *, reload_after_save: bool = False) -> PimPreparationResult:
         """Save a prepared Draft product and verify the version increment.
 
         This is intentionally opt-in: callers must have already prepared a
@@ -2785,6 +2810,15 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
                 "PIMBO still has unsaved changes after automatic Save",
                 max(self.timeout, 20.0),
             )
+            if reload_after_save:
+                # Shared content already needs a persisted-field read-back.
+                # Read its version from that same fresh page, not stale Metadata.
+                self._wait_until(self._save_is_settled, "PIMBO Save request did not finish before reload",
+                                 max(self.timeout, 20.0))
+                self.driver.refresh()
+                self.wait_ready()
+                if self.product_id != result.product_id or self.current_status().casefold() != "draft" or self.is_dirty():
+                    raise PimAutomationError("PIMBO product identity, Draft status or clean state changed after Save reload")
             self._wait_until(
                 lambda: (
                     version
@@ -2795,7 +2829,10 @@ class PimboProductEditor(PimboChoiceMixin, PimboContentInspectionMixin):
                 "PIMBO product version did not increase after automatic Save",
                 max(self.timeout, 20.0),
             )
-            self._verify_saved_tables()
+            if reload_after_save:
+                self._verify_saved_tables(reload=False)
+            else:
+                self._verify_saved_tables()
         except Exception as error:
             return result.with_status(PimPreparationStatus.FAILED, error=str(error))
         return result.with_status(PimPreparationStatus.SAVED_AUTOMATICALLY, error="")

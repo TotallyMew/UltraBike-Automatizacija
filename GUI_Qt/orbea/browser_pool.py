@@ -19,6 +19,7 @@ class BrowserCountControl(QWidget):
         box.setSpacing(4)
         row = QHBoxLayout()
         self.label = BodyLabel(self)
+        self.label.setWordWrap(True)
         self.combo = ComboBox(self)
         for count in range(1, 5):
             self.combo.addItem(str(count), userData=count)
@@ -63,8 +64,8 @@ class BrowserCountControl(QWidget):
 
     def retranslate_ui(self):
         if self.downloads:
-            self.label.setText(self.screen._t("orbea.browsers.download_label", "Orbea download browsers"))
-            self.hint.setText(self.screen._t("orbea.browsers.download_hint", "Download different model pages in parallel. Bikes sharing one page stay together; each bike's selected items are collected in one pass."))
+            self.label.setText(self.screen._t("orbea.browsers.download_label", "Orbea lookup and download browsers"))
+            self.hint.setText(self.screen._t("orbea.browsers.download_hint", "Check different model codes and download pages with 1–4 browsers. Pimbo scanning uses your connected browser. Colour/size variants and related builds stay together; completed matches resume from the saved run."))
         else:
             self.label.setText(self.screen._t("orbea.browsers.label", "Pimbo browsers"))
             self.hint.setText(self.screen._t("orbea.browsers.hint", "Uploads, source reading and copying use separate signed-in browsers. Stop finishes active products before closing extra browsers."))

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    CardWidget, CheckBox, ComboBox, FlowLayout, LineEdit,
+    CardWidget, CheckBox, ComboBox, LineEdit,
     PlainTextEdit, PrimaryPushButton, ProgressBar, PushButton, ScrollArea,
     TitleLabel, isDarkTheme, qconfig,
 )
@@ -16,6 +16,7 @@ from qfluentwidgets import (
 from GUI_Qt.styles.theme_config import get_accent_colors, get_status_text_color, get_subtle_border, get_surface_color, get_text_color
 from GUI_Qt.styles.screen_theme import apply_screen_palette
 from tools.orbea_automation.run_report import STAGE_LABELS
+from .flow_layout import FlowLayout
 
 
 def _clock(seconds):

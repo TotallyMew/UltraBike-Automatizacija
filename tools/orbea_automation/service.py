@@ -26,7 +26,7 @@ from .models import (
 )
 from .pimbo import PimboBrowserClient
 from .report import write_image_manifest, write_report
-from .utils import canonicalize_url, image_folder_name, relative_or_absolute
+from .utils import canonicalize_url, image_folder_name, relative_or_absolute, image_source_key
 
 
 ProgressCallback = Callable[[RunProgress], None]
@@ -68,6 +68,7 @@ class _ProgressReporter:
             counts=self.checkpoint.counts(),
             elapsed_seconds=now - self.started,
             eta_seconds=eta,
+            run_dir=str(self.checkpoint.run_dir),
         )
         try:
             self.callback(progress)
@@ -100,11 +101,12 @@ class OrbeaAutomationService:
         self._website_client: Any = None
         self._public_profile_slot = 0
         self._parallel_downloading = False
+        self._parallel_looking_up = False
         self._public_driver_claim = None
 
     def cancel(self) -> None:
         self._cancellation.cancel()
-        if self._parallel_downloading:
+        if self._parallel_downloading or self._parallel_looking_up:
             # Public-site sessions belong to their downloader threads. Their
             # shared token stops work; each thread closes its own resources.
             return
@@ -227,7 +229,7 @@ class OrbeaAutomationService:
                 continue
             if result.get("website_validation_error"):
                 continue
-            canonical_url = canonicalize_url(result.get("catalogue_url", ""))
+            canonical_url = image_source_key(result)
             if not canonical_url:
                 result["geometry_status"] = "not_available"
                 result["size_guide_status"] = "not_available"
@@ -238,6 +240,7 @@ class OrbeaAutomationService:
                 {
                     "url": result.get("catalogue_url", ""),
                     "canonical_url": canonical_url,
+                    "configuration_code": result.get("catalogue_configuration_code", ""),
                     "model": result.get("catalogue_model") or result.get("title") or "Orbea bike",
                     "models": [],
                     "variant_skus": [],
@@ -392,6 +395,14 @@ class OrbeaAutomationService:
                         f"Tables {job_index}/{len(processable)}: {job['model']} "
                         f"(attempt {record['attempts']})",
                     )
+                    def after_navigation():
+                        ready = getattr(self._website_client, "wait_for_product", None)
+                        if driver_factory is not None and callable(ready):
+                            ready()
+                        if job.get("configuration_code"):
+                            from .configurations import select_configuration
+                            select_configuration(self._image_driver, job["configuration_code"],
+                                timeout=config.selector_timeout, check=lambda: self._check_cancelled(token))
                     result = capture_orbea_tables(
                         self._image_driver,
                         job["url"],
@@ -401,8 +412,8 @@ class OrbeaAutomationService:
                         need_size_guide=need_size,
                         geometry_position="low",
                         timeouts=timeouts,
-                        **({"after_navigation": self._website_client.wait_for_product}
-                           if driver_factory is not None and callable(getattr(self._website_client, "wait_for_product", None)) else {}),
+                        **({"after_navigation": after_navigation} if job.get("configuration_code") or
+                           (driver_factory is not None and callable(getattr(self._website_client, "wait_for_product", None))) else {}),
                     )
                     apply_capture_result(record, result, "low")
                     record["retryable"] = bool(result.get("retryable"))
@@ -445,9 +456,10 @@ class OrbeaAutomationService:
     ) -> None:
         """Download every published colour for each unique matched Orbea URL."""
 
+        jobs = self._image_jobs(checkpoint)
         urls = [
             str(job.get("url") or "").strip()
-            for job in self._image_jobs(checkpoint)
+            for job in jobs
             if str(job.get("url") or "").strip()
         ]
         output_dir = checkpoint.run_dir / "product-photos"
@@ -486,14 +498,36 @@ class OrbeaAutomationService:
             )
 
         try:
-            result = service.run_many(
-                urls,
-                output_dir,
-                asset_root=checkpoint.run_dir.parent / ".orbea-assets",
-                progress=photo_progress,
-                log=lambda message: self._log(log, message),
-                cancellation=token,
-            )
+            if any(job.get("configuration_code") for job in jobs):
+                from types import SimpleNamespace
+                import hashlib
+                results = []
+                for job in jobs:
+                    self._check_cancelled(token)
+                    code = job.get("configuration_code", "")
+                    product = (self._website_client.fetch_configuration(job["url"], code) if code else
+                               self._website_client.fetch(job["url"]))
+                    name = (code or "Orbea") + "-" + hashlib.sha256(job["canonical_url"].encode()).hexdigest()[:8]
+                    results.append(service.run_from_html(job["url"], product.page_html, output_dir,
+                        product_folder=name, asset_root=checkpoint.run_dir.parent / ".orbea-assets",
+                        progress=photo_progress, log=lambda message: self._log(log, message), cancellation=token,
+                        **({"model_code": code} if code else {})))
+                    if results[-1].cancelled:
+                        break
+                result = SimpleNamespace(products=len(results), variants=sum(item.variants for item in results),
+                    views=sum(item.views for item in results), files=tuple(path for item in results for path in item.files),
+                    failures=tuple(message for item in results for message in item.failures),
+                    unavailable=tuple(message for item in results for message in item.unavailable),
+                    cancelled=any(item.cancelled for item in results))
+            else:
+                result = service.run_many(
+                    urls,
+                    output_dir,
+                    asset_root=checkpoint.run_dir.parent / ".orbea-assets",
+                    progress=photo_progress,
+                    log=lambda message: self._log(log, message),
+                    cancellation=token,
+                )
         except Exception as error:
             message = f"{type(error).__name__}: {error}"
             checkpoint.data["product_photos"] = {
@@ -540,13 +574,50 @@ class OrbeaAutomationService:
         if cancelled:
             raise RunCancelled("The Orbea product photo download was stopped")
 
-    def _lookup_products(self, website, checkpoint, reporter, token, log, *, row_keys=None, only_missing=False) -> None:
-        from .website import OrbeaAccessError, WEBSITE_LOOKUP_VERSION, template_code
-
-        rows = [row for row in checkpoint.results if row.get("sku") and row.get("status") in {"code_match", "title_only", "ambiguous", "unmatched"}
+    @staticmethod
+    def _lookup_rows(checkpoint, *, row_keys=None, only_missing=False):
+        return [row for row in checkpoint.results if row.get("sku") and row.get("status") in {"code_match", "title_only", "ambiguous", "unmatched"}
                 and not (row.get("manual_product") and row.get("status") == "code_match" and row.get("catalogue_url"))
                 and (row_keys is None or row.get("row_key") in row_keys)
                 and (not only_missing or not (row.get("status") == "code_match" and row.get("catalogue_url")))]
+
+    def _lookup_products(self, website, checkpoint, reporter, token, log, *, row_keys=None, only_missing=False, config=None) -> None:
+        """Flush diagnostics during long lookups, including before navigation."""
+        if config is not None and config.download_browser_count > 1:
+            from .parallel_lookups import lookup_groups, lookup_parallel
+            rows = self._lookup_rows(checkpoint, row_keys=row_keys, only_missing=only_missing)
+            groups = lookup_groups(rows, pending_only=True)
+            if len(groups) > 1:
+                lookup_parallel(self, website, config, checkpoint, reporter, token, log, rows, groups,
+                                only_missing=only_missing)
+                return
+        previous_progress = getattr(website, "lookup_progress", None)
+        try:
+            with (checkpoint.run_dir / "website-lookup.log").open("a", encoding="utf-8") as log_file:
+                def lookup_log(message):
+                    try:
+                        log_file.write(f"[{utc_now()}] {message}\n")
+                        log_file.flush()
+                    finally:
+                        self._log(log, message)
+                self._lookup_products_impl(website, checkpoint, reporter, token, lookup_log,
+                                           row_keys=row_keys, only_missing=only_missing)
+        finally:
+            if hasattr(website, "lookup_progress"):
+                website.lookup_progress = previous_progress
+
+    def _lookup_products_impl(self, website, checkpoint, reporter, token, log, *, row_keys=None, only_missing=False) -> None:
+        from .website import OrbeaAccessError, WEBSITE_LOOKUP_VERSION, template_code
+
+        def lookup_details(row, current):
+            def notify(message):
+                message = f"Orbea {row['sku']}: {message}"
+                self._log(log, message)
+                reporter.emit("website_lookup", current, len(rows), message)
+            if hasattr(website, "lookup_progress"):
+                website.lookup_progress = notify
+
+        rows = self._lookup_rows(checkpoint, row_keys=row_keys, only_missing=only_missing)
         matches = {}
         saved_queries = set()
         lookup_errors = {}
@@ -557,8 +628,10 @@ class OrbeaAutomationService:
                 if not query:
                     continue
                 if saved.get("status") == "code_match" and saved.get("catalogue_code") == query and saved.get("catalogue_url"):
-                    matches[query] = MatchResult("code_match", "Orbea TTCC search", CatalogueEntry(
-                        query[:-4], query, saved.get("catalogue_model", ""), product_link=saved["catalogue_url"]))
+                    matches[query] = MatchResult("code_match", saved.get("match_method") or "Orbea TTCC search", CatalogueEntry(
+                        query[:-4], query, saved.get("catalogue_model", ""), product_link=saved["catalogue_url"],
+                        configuration_code=saved.get("catalogue_configuration_code", ""),
+                        configuration_label=saved.get("catalogue_configuration_label", "")), note=saved.get("note", ""))
                     saved_queries.add(query)
                 elif saved.get("status") == "unmatched":
                     # A completed regional search with no exact match is also
@@ -578,6 +651,8 @@ class OrbeaAutomationService:
             row["website_lookup_query"] = query
             row["website_lookup_source"] = "saved_result" if query in saved_queries else "shared_result" if reused_result else "search"
             message = f"Reusing Orbea result: {query} for {row['sku']}" if reused_result else f"Finding Orbea URL: {query or row['sku']}"
+            lookup_details(row, index - 1)
+            self._log(log, message)
             reporter.emit("website_lookup", index - 1, len(rows), message)
             try:
                 if query in lookup_errors:
@@ -601,6 +676,8 @@ class OrbeaAutomationService:
                 if getattr(website, "regions", None):
                     checkpoint.data["orbea_regions"] = list(website.regions)
             except RunCancelled:
+                raise
+            except OrbeaDownloadSessionError:
                 raise
             except OrbeaAccessError as error:
                 row["website_validation_error"] = f"{type(error).__name__}: {error}"
@@ -635,8 +712,65 @@ class OrbeaAutomationService:
                 self._log(log, f"Orbea website: {row['sku']} ({query}) — {row.get('note') or row['status']}")
                 message = f"{row['sku']}: {row['status']}"
             reporter.emit("website_lookup", index, len(rows), message)
+        self._recover_lookup_products(website, checkpoint, reporter, token, log, rows)
         checkpoint.data["website_lookup_completed"] = not any(row.get("website_lookup_status") == "error" for row in rows)
         checkpoint.save()
+
+    def _recover_lookup_products(self, website, checkpoint, reporter, token, log, rows):
+        from .website import OrbeaAccessError, WEBSITE_LOOKUP_VERSION
+
+        def lookup_details(row):
+            def notify(message):
+                message = f"Orbea {row['sku']}: {message}"
+                self._log(log, message)
+                reporter.emit("website_lookup", len(rows), len(rows), message)
+            if hasattr(website, "lookup_progress"):
+                website.lookup_progress = notify
+
+        # A later exact match can reveal a sibling which an earlier code search
+        # missed. Revisit unresolved rows against relevant verified pages once
+        # all seeds are known, including saved/manual matches outside a selection.
+        recover = getattr(website, "lookup_configuration", None)
+        if callable(recover):
+            from .configurations import model_search_query, configuration_search_key
+            for row in rows:
+                if row.get("status") not in {"unmatched", "ambiguous"}:
+                    continue
+                self._check_cancelled(token)
+                name = model_search_query(row.get("title", ""))
+                if not name:
+                    continue
+                build = configuration_search_key(name)
+                seeds = [(item["catalogue_url"], item.get("catalogue_model") or item.get("title", "")) for item in checkpoint.results
+                         if item.get("status") == "code_match" and item.get("catalogue_url")
+                         and configuration_search_key(item.get("catalogue_model") or item.get("title", "")) == build]
+                if not seeds:
+                    continue
+                reporter.emit("website_lookup", len(rows), len(rows), f"Checking related configurations for {row['sku']}")
+                lookup_details(row)
+                try:
+                    match = recover(row["sku"], row.get("title", ""), candidates=seeds)
+                    if match is not None and match.entry is not None:
+                        if row.get("catalogue_url") != match.entry.product_link:
+                            row.pop("collection_stages", None)
+                            row.pop("collection_status", None)
+                        row.update(status=match.status, match_method=match.method, note=match.note, **match.catalogue_fields())
+                        row.update(website_lookup_status="done", website_lookup_version=WEBSITE_LOOKUP_VERSION,
+                                   website_lookup_source="related_configuration")
+                        row.pop("website_validation_error", None)
+                        self._log(log, f"{row['sku']}: recovered {match.entry.template_code} — {match.note}")
+                except RunCancelled:
+                    raise
+                except OrbeaDownloadSessionError:
+                    raise
+                except OrbeaAccessError as error:
+                    row.update(website_lookup_status="error", website_validation_error=str(error))
+                    checkpoint.data["website_lookup_completed"] = False
+                    checkpoint.save()
+                    raise
+                except Exception as error:
+                    row.update(status="ambiguous", website_lookup_status="error", website_validation_error=str(error), note=str(error))
+                checkpoint.save()
 
     def _prepare_matched_retry(self, config, checkpoint):
         """Make selected downloads pending while retaining the saved matches."""
@@ -672,7 +806,7 @@ class OrbeaAutomationService:
                                 from .upload import invalidate_saved_photo_upload
                                 invalidate_saved_photo_upload(folder, sku=row["sku"], product_id=row.get("product_id"))
         if "tables" in selected:
-            urls = {canonicalize_url(row["catalogue_url"]) for row in rows}
+            urls = {image_source_key(row) for row in rows}
             for url in urls:
                 if url in checkpoint.images:
                     checkpoint.images[url].update(geometry_status="pending", size_guide_status="pending",
@@ -688,12 +822,13 @@ class OrbeaAutomationService:
 
     def _collect_website_product(self, website, config, checkpoint, reporter, token, log, row, *,
         retry_failed, pending_by_url, product_cache, photo_cache, refresh_reports=True):
-        from .collection import collect_packages, missing_downloads, validate_product
+        from .collection import collect_packages, missing_downloads, completed_package, validate_product, fetch_row_product
+        from .utils import product_source_key
         from .website import OrbeaAccessError
         self._check_cancelled(token)
         if row.get("status") == "code_match":
             pending = missing_downloads(row, config, checkpoint.run_dir)
-            if config.downloads_only and not pending:
+            if not pending and completed_package(row, config, checkpoint.run_dir):
                 if config.download_product_photos:
                     from .photo_packages import package_folder
                     package_folder(checkpoint, row)
@@ -701,13 +836,16 @@ class OrbeaAutomationService:
             source_needs = pending_by_url.get(canonicalize_url(row["catalogue_url"]), pending)
             website.collect_description = "description" in source_needs
             website.collect_specifications = "specifications" in source_needs
-            if any((config.download_images, config.download_description, config.download_specifications, config.download_product_photos)):
+            if pending:
                 checkpoint.set_phase("product_data")
                 try:
-                    key = canonicalize_url(row["catalogue_url"])
+                    key = product_source_key(row)
                     if key not in product_cache:
-                        product_cache[key] = website.fetch(row["catalogue_url"])
+                        product_cache[key] = fetch_row_product(website, row)
                     validate_product(product_cache[key], row)
+                    if getattr(product_cache[key], "configuration_code", ""):
+                        row["catalogue_configuration_code"] = product_cache[key].configuration_code
+                        row["catalogue_configuration_label"] = product_cache[key].configuration_label
                     if row.get("manual_product"):
                         row["catalogue_model"] = product_cache[key].name
                     row.pop("website_validation_error", None)
@@ -749,7 +887,7 @@ class OrbeaAutomationService:
         write_image_manifest(checkpoint)
         write_report(checkpoint)
         if not retry_matched and not config.downloads_only:
-            self._lookup_products(website, checkpoint, reporter, token, log)
+            self._lookup_products(website, checkpoint, reporter, token, log, config=config)
         write_report(checkpoint)
         if not retry_matched and not config.downloads_only and not checkpoint.data.get("website_lookup_completed"):
             return
@@ -767,11 +905,13 @@ class OrbeaAutomationService:
                     retry_failed=retry_failed, pending_by_url=pending_by_url,
                     product_cache=product_cache, photo_cache=photo_cache)
                 reporter.emit("product_data", index, len(rows), f"{row['sku']}: {row.get('collection_status', 'checked')}")
-        selected_urls = {canonicalize_url(row.get("catalogue_url")) for row in rows}
+        selected_urls = {image_source_key(row) for row in rows}
+        relevant_urls = (selected_urls if checkpoint.data.get("selected_download_row_keys") is not None else
+                         {image_source_key(row) for row in checkpoint.results if row.get("status") == "code_match"})
         checkpoint.data["images_completed"] = not config.download_images or not any(
             record.get(field) not in {"downloaded", "not_available"}
             for url, record in checkpoint.images.items()
-            if checkpoint.data.get("selected_download_row_keys") is None or url in selected_urls
+            if url in relevant_urls
             for field in ("geometry_status", "size_guide_status"))
         completion_rows = rows if checkpoint.data.get("selected_download_row_keys") is not None else [
             row for row in checkpoint.results if row.get("status") == "code_match"]
@@ -895,10 +1035,21 @@ class OrbeaAutomationService:
         reporter: _ProgressReporter | None = None
         cancelled = False
         failure: BaseException | None = None
+        run_log = None
+        log_lock = threading.RLock()
+        original_log = log
         try:
             checkpoint = open_or_create_checkpoint(
                 config, resume=resume, retry_failed=retry_failed, retry_matched=retry_matched, download_missing=download_missing
             )
+            run_log = (checkpoint.run_dir / 'run.log').open('a', encoding='utf-8')
+            def saved_log(message):
+                with log_lock:
+                    run_log.write(f'[{utc_now()}] {message}\n')
+                    run_log.flush()
+                    self._log(original_log, message)
+            log = saved_log
+            self._log(log, f'{"Resuming" if checkpoint.resumed else "Starting"} Orbea run {checkpoint.run_dir.name}')
             if retry_matched or explicit_download_missing or retry_failed:
                 if selected_row_keys is None:
                     checkpoint.data.pop("selected_download_row_keys", None)
@@ -997,11 +1148,11 @@ class OrbeaAutomationService:
                 checkpoint.set_phase("product_data" if retry_matched else "website_lookup")
                 if lookup_missing:
                     self._lookup_products(website, checkpoint, reporter, token, log,
-                                          row_keys=set(keys), only_missing=True)
+                                          row_keys=set(keys), only_missing=True, config=config)
                 if config.collect_product_data:
                     self._collect_website_products(website, config, checkpoint, reporter, token, log, retry_failed=retry_failed, retry_matched=retry_matched)
                 elif not retry_matched:
-                    self._lookup_products(website, checkpoint, reporter, token, log)
+                    self._lookup_products(website, checkpoint, reporter, token, log, config=config)
             self._check_cancelled(token)
             if config.download_images and not config.collect_product_data and (retry_matched or checkpoint.data.get("website_lookup_completed")):
                 checkpoint.set_phase("images")
@@ -1063,6 +1214,8 @@ class OrbeaAutomationService:
                 checkpoint.mark_cancelled()
         except BaseException as error:
             failure = error
+            import traceback
+            self._log(log, traceback.format_exc())
             if checkpoint is not None:
                 checkpoint.data["last_error"] = f"{type(error).__name__}: {error}"
                 checkpoint.data["completed"] = False
@@ -1070,8 +1223,15 @@ class OrbeaAutomationService:
         finally:
             try:
                 failure = self._finalize_run(checkpoint, log, failure)
+                if checkpoint is not None:
+                    self._log(log, f'Orbea run saved: completed={checkpoint.data.get("completed", False)}, '
+                                  f'cancelled={cancelled}, counts={checkpoint.counts()}')
             finally:
-                PIMBO_AUTOMATION_LOCK.release()
+                try:
+                    if run_log is not None:
+                        run_log.close()
+                finally:
+                    PIMBO_AUTOMATION_LOCK.release()
 
         if failure is not None and checkpoint is None:
             raise failure

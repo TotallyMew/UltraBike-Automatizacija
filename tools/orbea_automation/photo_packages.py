@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import unicodedata
+import traceback
 from pathlib import Path
 
 from .catalogue import normalize_code
@@ -13,7 +14,7 @@ from .image_store import link_image
 from .models import RunCancelled
 from .photos import OrbeaPhotoService, OrbeaPhotoVariant, parse_orbea_photo_product
 from .specifications import parse_orbea_name
-from .utils import canonicalize_url, relative_or_absolute
+from .utils import canonicalize_url, relative_or_absolute, product_source_key
 from .website import template_code, product_matches
 
 PHOTOS_CAPTURE_VERSION = 2
@@ -159,11 +160,11 @@ def package_folder(checkpoint, row):
 
 def collect_colour_photos(service, product, row, config, checkpoint, token, log, cache, folder, *, website):
     from .collection import stage_complete
-    key = canonicalize_url(row["catalogue_url"])
+    key = product_source_key(row)
     if key not in cache:
         entry = cache[key] = {"matches": {}, "errors": {}, "results": {}}
         pending = [item for item in checkpoint.download_rows
-                   if canonicalize_url(item.get("catalogue_url", "")) == key
+                   if product_source_key(item) == key
                    and not stage_complete("photos", item.get("collection_stages", {}).get("photos", {}), checkpoint.run_dir)]
         custom_rows, regular_rows = [], []
         for item in pending:
@@ -174,12 +175,13 @@ def collect_colour_photos(service, product, row, config, checkpoint, token, log,
                 entry["matches"][item["row_key"]] = OrbeaPhotoVariant("Custom", "Your Design (default)", "")
             else:
                 regular_rows.append(item)
-        name = (template_code(row["sku"]) or "Orbea") + "-" + hashlib.sha256(key.encode()).hexdigest()[:8]
+        name = (template_code(row["sku"]) or "Orbea") + "-" + hashlib.sha256(repr(key).encode()).hexdigest()[:8]
         shared_root = checkpoint.run_dir / "product-photos"
         model_folder = shared_root / name
         if regular_rows:
             try:
-                photo_product = parse_orbea_photo_product(product.page_html, product.url)
+                selection = {"model_code": product.configuration_code} if getattr(product, "configuration_code", "") else {}
+                photo_product = parse_orbea_photo_product(product.page_html, product.url, **selection)
                 for item in regular_rows:
                     try:
                         entry["matches"][item["row_key"]] = match_photo_colour(photo_product, item, source_model=product.name)
@@ -193,7 +195,7 @@ def collect_colour_photos(service, product, row, config, checkpoint, token, log,
                     try:
                         result = photo_service.run_from_html(product.url, product.page_html, shared_root,
                             cancellation=token, log=log, product_folder=name,
-                            asset_root=config.output_root / ".orbea-assets", variant_codes=codes)
+                            asset_root=config.output_root / ".orbea-assets", variant_codes=codes, **selection)
                     finally:
                         service._photo_service = None
                     if result.cancelled:
@@ -203,19 +205,22 @@ def collect_colour_photos(service, product, row, config, checkpoint, token, log,
             except RunCancelled:
                 raise
             except Exception as error:
+                service._log(log, traceback.format_exc())
                 for item in regular_rows:
                     entry["errors"].setdefault(item["row_key"], f"{type(error).__name__}: {error}")
         if custom_rows:
             try:
                 service._log(log, "Selecting Your Design and saving its untouched default photos")
+                selection = {"model_code": product.configuration_code} if getattr(product, "configuration_code", "") else {}
                 result = website.read_default_custom_photos(product.url, model_folder / "Custom",
-                    asset_root=config.output_root / ".orbea-assets", log=log)
+                    asset_root=config.output_root / ".orbea-assets", log=log, **selection)
                 if result.cancelled:
                     raise RunCancelled("The Custom Orbea photo download was stopped")
                 entry["results"]["Custom"] = (result, model_folder / "Custom", ("Custom",))
             except RunCancelled:
                 raise
             except Exception as error:
+                service._log(log, traceback.format_exc())
                 for item in custom_rows:
                     entry["errors"][item["row_key"]] = f"Custom Your Design photos: {type(error).__name__}: {error}"
     entry = cache[key]

@@ -41,6 +41,7 @@ USER_AGENT = (
 MAX_PAGE_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_BYTES = 80 * 1024 * 1024
+MAX_LAYER_CACHE_BYTES = 96 * 1024 * 1024
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 
 
@@ -172,20 +173,24 @@ def _safe_filename(value: str, fallback: str) -> str:
 def _decode_json_parse_value(raw: str) -> Any:
     """Decode the argument of the page's ``JSON.parse('...')`` assignment."""
 
-    candidate = html_module.unescape(str(raw or "")).strip()
-    try:
-        return json.loads(candidate)
-    except json.JSONDecodeError:
-        pass
-
-    # Orbea encodes quotes as \u0022 inside a JavaScript single-quoted string.
-    # Raw double quotes are escaped only for the temporary JSON string wrapper.
-    wrapped_body = re.sub(r'(?<!\\)"', r'\\"', candidate)
-    try:
-        decoded = json.loads(f'"{wrapped_body}"')
-        return json.loads(decoded)
-    except (json.JSONDecodeError, TypeError) as error:
-        raise ValueError("Orbea product configuration could not be decoded") from error
+    original = str(raw or "").strip()
+    error = None
+    # BeautifulSoup has already decoded the HTML attribute. Entities inside
+    # JSON values (e.g. a component's 29&quot; HTML) must survive until that
+    # component is rendered; decoding them first corrupts JSON string quoting.
+    for candidate in dict.fromkeys((original, html_module.unescape(original))):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+        # Orbea encodes quotes as \u0022 in a JS single-quoted string.
+        wrapped_body = re.sub(r'(?<!\\)"', r'\\"', candidate)
+        try:
+            decoded = json.loads(f'"{wrapped_body}"')
+            return json.loads(decoded)
+        except (json.JSONDecodeError, TypeError) as failure:
+            error = failure
+    raise ValueError("Orbea product configuration could not be decoded") from error
 
 
 def _json_assignment(source: str, name: str) -> Any:
@@ -201,15 +206,15 @@ def _json_assignment(source: str, name: str) -> Any:
 
 def _localized_name(value: Any, fallback: str) -> str:
     if isinstance(value, str) and value.strip():
-        return value.strip()
+        return html_module.unescape(value.strip())
     if isinstance(value, Mapping):
         for key in ("en", "en-au", "es"):
             name = value.get(key)
             if isinstance(name, str) and name.strip():
-                return name.strip()
+                return html_module.unescape(name.strip())
         for name in value.values():
             if isinstance(name, str) and name.strip():
-                return name.strip()
+                return html_module.unescape(name.strip())
     return fallback
 
 
@@ -291,7 +296,7 @@ def _forced_component_variants(product: OrbeaPhotoProduct, colours: Mapping[str,
     return forced
 
 
-def parse_orbea_photo_product(page_html: str, source_url: str) -> OrbeaPhotoProduct:
+def parse_orbea_photo_product(page_html: str, source_url: str, *, model_code: str = "") -> OrbeaPhotoProduct:
     """Parse the published configurator template embedded in a product page."""
 
     source_url = normalize_orbea_product_url(source_url)
@@ -302,6 +307,18 @@ def parse_orbea_photo_product(page_html: str, source_url: str) -> OrbeaPhotoProd
     initializer = detail.get("x-init", "")
     current = _json_assignment(initializer, "currentTemplate")
     templates = _json_assignment(initializer, "templates")
+    selected_metadata = None
+    if model_code:
+        from .configurations import configuration_model
+        selected_metadata = configuration_model(soup, model_code).product
+        templates = selected_metadata.get("templates") or []
+        current_id = current.get("id") if isinstance(current, Mapping) else None
+        current = next((item for item in templates if isinstance(item, Mapping) and item.get("id") == current_id
+                        and item.get("type") in (None, "standard")), None)
+        if current is None:
+            current = next((item for item in templates if isinstance(item, Mapping) and item.get("type") == "standard"), None)
+        if current is None:
+            raise ValueError(f"No published image template exists for selected Orbea model {model_code}")
 
     template: Mapping[str, Any] | None = current if isinstance(current, Mapping) else None
     if template is None and isinstance(templates, list):
@@ -388,7 +405,7 @@ def parse_orbea_photo_product(page_html: str, source_url: str) -> OrbeaPhotoProd
     if not title and h1 is not None:
         title = h1.get_text(" ", strip=True)
     title = title or fallback_title
-    metadata = _json_assignment(initializer, "product")
+    metadata = selected_metadata if selected_metadata is not None else _json_assignment(initializer, "product")
     metadata = metadata if isinstance(metadata, Mapping) else {}
     rules = tuple(rule for group in (template.get("rules") or [])
                   if isinstance(group, Mapping) and group.get("status") in (None, "published")
@@ -627,6 +644,9 @@ class OrbeaPhotoService:
             manifest = json.loads(manifest_bytes.decode("utf-8"))
             if not isinstance(manifest, Mapping) or manifest.get("hash") not in (None, product.asset_hash):
                 raise ValueError("Orbea returned an invalid image manifest")
+
+            if manifest.get('components') and not product.components:
+                raise ValueError(f'Orbea does not publish the component selections needed to assemble photos for {product.model_code}; the default model cannot supply them')
             return product, manifest
         finally:
             if owns_session:
@@ -641,7 +661,14 @@ class OrbeaPhotoService:
         for image in images:
             if image.size != size:
                 raise ValueError("Orbea returned image layers with mismatched dimensions")
-            canvas.alpha_composite(image.convert("RGBA"))
+            if image.mode == 'RGBA':
+                canvas.alpha_composite(image)
+            else:
+                rgba = image.convert('RGBA')
+                try:
+                    canvas.alpha_composite(rgba)
+                finally:
+                    rgba.close()
         return canvas
 
     @staticmethod
@@ -681,6 +708,7 @@ class OrbeaPhotoService:
         product_folder: str | None = None,
         asset_root: str | Path | None = None,
         variant_codes: Iterable[str] | None = None,
+        model_code: str = "",
     ) -> OrbeaPhotoRunResult:
         """Download all colour variants and views, retaining successful files."""
 
@@ -715,7 +743,7 @@ class OrbeaPhotoService:
                 product_html = page_bytes.decode("utf-8", errors="replace")
             else:
                 product_html = str(page_html)
-            product = parse_orbea_photo_product(product_html, source_url)
+            product = parse_orbea_photo_product(product_html, source_url, **({"model_code": model_code} if model_code else {}))
             if variant_codes is not None:
                 selected_codes = {str(code) for code in variant_codes}
                 available_codes = {variant.code for variant in product.variants}
@@ -731,6 +759,9 @@ class OrbeaPhotoService:
             manifest = json.loads(manifest_bytes.decode("utf-8"))
             if not isinstance(manifest, Mapping) or manifest.get("hash") not in (None, product.asset_hash):
                 raise ValueError("Orbea returned an invalid image manifest")
+
+            if manifest.get('components') and not product.components:
+                raise ValueError(f'Orbea does not publish the component selections needed to assemble photos for {product.model_code}; the default model cannot supply them')
 
             product_dir = output_root / _safe_filename(
                 product_folder or product.title,
@@ -848,6 +879,15 @@ class OrbeaPhotoService:
                         message = f"{label}: {type(error).__name__}: {error}"
                         failures.append(message)
                         self._callback(log, f"Failed {message}")
+                    finally:
+                        # Keep only a small reusable layer cache between views.
+                        # A gallery across several colours otherwise retains
+                        # hundreds of megabytes per browser until the model ends.
+                        cached_bytes = sum(image.width * image.height * 4 for image in layer_cache.values())
+                        while layer_cache and cached_bytes > MAX_LAYER_CACHE_BYTES:
+                            old = layer_cache.pop(next(iter(layer_cache)))
+                            cached_bytes -= old.width * old.height * 4
+                            old.close()
                     completed += 1
                     self._callback(
                         progress,
@@ -920,6 +960,7 @@ class OrbeaPhotoService:
         *,
         product_folder: str = "product-photos",
         variant_codes: Iterable[str] | None = None,
+        model_code: str = "",
         progress: ProgressCallback | None = None,
         log: LogCallback | None = None,
         cancellation: Any = None,
@@ -937,6 +978,7 @@ class OrbeaPhotoService:
             product_folder=product_folder,
             asset_root=asset_root,
             variant_codes=variant_codes,
+            model_code=model_code,
         )
 
     def run_many(

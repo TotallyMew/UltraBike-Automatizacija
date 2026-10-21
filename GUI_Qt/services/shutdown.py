@@ -9,7 +9,7 @@ class ShutdownService:
         "product_lookup_screen", "brand_url_screen", "brand_image_screen", "basso_images_screen", "pinarello_images_screen",
         "spec_checker_screen", "castelli_url_getter_screen",
         "castelli_image_downloader_screen", "abus_url_getter_screen",
-        "oakley_url_getter_screen", "orbea_screen", "kross_screen",
+        "oakley_url_getter_screen", "orbea_screen", "kross_screen", "factor_screen",
     )
 
     def __init__(self, main_window):

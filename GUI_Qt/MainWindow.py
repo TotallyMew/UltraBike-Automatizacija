@@ -146,6 +146,7 @@ class MainWindow(FluentWindow):
         self.brand_image_screen = None
         self.orbea_screen = None
         self.kross_screen = None
+        self.factor_screen = None
 
         # Top bar reference
         self.top_bar = None
@@ -279,6 +280,7 @@ class MainWindow(FluentWindow):
                 (getattr(self, 'oakley_url_getter_screen', None), "nav.oakley_url_getter"),
                 (getattr(self, 'orbea_screen', None), "nav.orbea"),
                 (getattr(self, 'kross_screen', None), "nav.kross"),
+                (getattr(self, 'factor_screen', None), "nav.factor"),
             ]
 
             for screen, key in mapping:
@@ -794,6 +796,7 @@ class MainWindow(FluentWindow):
                 getattr(self, "oakley_url_getter_screen", None),
                 getattr(self, "orbea_screen", None),
                 getattr(self, "kross_screen", None),
+                getattr(self, "factor_screen", None),
             ):
                 if screen is not None and hasattr(screen, "retranslate_ui"):
                     try:

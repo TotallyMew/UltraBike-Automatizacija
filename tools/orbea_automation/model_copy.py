@@ -194,6 +194,31 @@ def load_copy_workbook(path: Path | str) -> list[OrbeaCopyGroup]:
 class OrbeaModelCopyService(SupplierUploadWorkflow):
     """A separate checkpointed workflow; Stop takes effect between products."""
 
+    copy_specifications = COPY_SPECIFICATIONS
+    template_type = OrbeaModelTemplate
+    load_workbook = staticmethod(load_copy_workbook)
+    source_title_parts = staticmethod(source_title_parts)
+    target_colour = staticmethod(target_colour)
+
+    @staticmethod
+    def copied_attributes(attributes):
+        return {name: list(values) for name, values in attributes.items()
+                if name.casefold() != "spalva" and values}
+
+    @staticmethod
+    def copied_title(template, current_title, colour):
+        return f"{template.model} / {colour} / {template.suffix}"
+
+    @staticmethod
+    def copied_specifications(template, finish):
+        return {**template.specifications, "Lako užbaigimas": finish}
+
+    @classmethod
+    def validate_template_fields(cls, template):
+        if (set(template.specifications) - set(cls.copy_specifications)
+                or any(name.casefold() == "spalva" for name in template.attributes)):
+            raise ValueError("Saved template contains fields outside model-copy scope")
+
     def __init__(self, driver, *, editor_factory=PimboProductEditor, pimbo_client_factory=KrossPimboClient):
         self.pimbo_driver = driver
         self.editor_factory = editor_factory
@@ -224,7 +249,7 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
         if result.status != "saved" or not template or not result.title:
             return False
         try:
-            fingerprint = self.colour_mapping.fingerprint_for(target_colour(result.title, template.model))
+            fingerprint = self.colour_mapping.fingerprint_for(self.target_colour(result.title, template.model))
         except ValueError:
             return False
         return bool(fingerprint and fingerprint != result.colour_mapping_fingerprint)
@@ -281,16 +306,15 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
         for value in data["groups"]:
             value = dict(value)
             value["rows"] = [OrbeaCopyRow(**row) for row in value["rows"]]
-            value["template"] = OrbeaModelTemplate(**value["template"]) if value.get("template") else None
+            value["template"] = cls.template_type(**value["template"]) if value.get("template") else None
             groups.append(OrbeaCopyGroup(**value))
         for group in groups:
             template = group.template
             if template and (template.ttcc != group.ttcc or template.source_sku != group.source_sku
                              or not template.product_id or not isinstance(template.version, int) or template.version < 0):
                 raise ValueError("Invalid saved model template")
-            if template and (set(template.specifications) - set(COPY_SPECIFICATIONS)
-                             or any(name.casefold() == "spalva" for name in template.attributes)):
-                raise ValueError("Saved template contains fields outside model-copy scope")
+            if template:
+                cls.validate_template_fields(template)
         results = [OrbeaModelCopyResult(**item) for item in data.get("results", [])]
         allowed = {(group.ttcc, group.source_sku, row.sku) for group in groups for row in group.targets}
         if any((item.ttcc, item.source_sku, item.sku) not in allowed for item in results):
@@ -298,7 +322,7 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
         fingerprints = {group.ttcc: group.template.fingerprint for group in groups if group.template}
         if any(item.template_fingerprint != fingerprints.get(item.ttcc) for item in results):
             raise ValueError("Checkpoint result belongs to another source snapshot")
-        current = load_copy_workbook(workbook)
+        current = cls.load_workbook(workbook)
         previous = {group.ttcc: group for group in groups}
         for group in current:
             old = previous.get(group.ttcc)
@@ -348,7 +372,7 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
         path = cls.checkpoint_path(workbook)
         if state is None:
             state = (cls.load_checkpoint(workbook, allow_scope_change=True) if path.is_file()
-                     else OrbeaCopyRunResult(load_copy_workbook(workbook), [], path))
+                     else OrbeaCopyRunResult(cls.load_workbook(workbook), [], path))
         elif Path(state.checkpoint_path).resolve() != path:
             raise ValueError("Source choices belong to another workbook")
         group = next((group for group in state.groups if group.ttcc == ttcc), None)
@@ -365,7 +389,7 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
         return state
 
     def capture_templates(self, workbook, *, selected_ttcc=None, progress=None, log=None, cancellation=None, item_finished=None):
-        groups = load_copy_workbook(workbook)
+        groups = self.load_workbook(workbook)
         path = self.checkpoint_path(workbook)
         self.prepare_upload_batch((None, None), progress=log)
         previous = []
@@ -406,11 +430,11 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
                 editor.switch_locale("lt")
                 version = editor.current_version()
                 title = editor.product_name()
-                model, _colour, suffix = source_title_parts(title)
+                model, _colour, suffix = self.source_title_parts(title)
                 description = editor.description_html(require_content=True)
                 categories = editor.selected_categories()
                 attributes = editor.read_attribute_values()
-                specifications = {name: value for name in COPY_SPECIFICATIONS
+                specifications = {name: value for name in self.copy_specifications
                                   if (value := editor.specification_value(name))}
                 if (editor.product_id != match.pimbo_product_id or version is None
                         or editor.current_version() != version):
@@ -421,8 +445,7 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
                     raise PimAutomationError("Source has no selected categories")
                 group.template = OrbeaModelTemplate(group.ttcc, group.source_sku, editor.product_id,
                     match.pimbo_product_url, version, model, suffix, title, categories,
-                    {name: list(values) for name, values in attributes.items()
-                     if name.casefold() != "spalva" and values}, specifications, description)
+                    self.copied_attributes(attributes), specifications, description)
                 group.status, group.error = "ready", ""
                 # Source inspection is read-only. Return to the list after the
                 # verified read instead of carrying editor defaults into a batch.
@@ -461,7 +484,7 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
             raise PimAutomationError("The target Spalva attribute did not retain its expected values")
         if editor.specification_value("Spalva") != colours[1]:
             raise PimAutomationError("The target Spalva specification changed; it must always be preserved")
-        for name, value in {**template.specifications, "Lako užbaigimas": finish}.items():
+        for name, value in self.copied_specifications(template, finish).items():
             if editor.specification_value(name) != value:
                 raise PimAutomationError(f"Specification {name!r} did not persist")
         if editor.normalize_description_html(editor.description_html()) != editor.normalize_description_html(template.description_html):
@@ -536,8 +559,8 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
                             raise PimAutomationError(base.error or "Target is not Draft")
                         editor.switch_locale("lt")
                         stage = "title"
-                        colour = target_colour(editor.product_name(), template.model)
-                        title = f"{template.model} / {colour} / {template.suffix}"
+                        colour = self.target_colour(editor.product_name(), template.model)
+                        title = self.copied_title(template, editor.product_name(), colour)
                         finish = lacquer_finish(colour)
                         result.title = title
                         mapped_colour = self.colour_mapping.values_for(colour)
@@ -558,7 +581,7 @@ class OrbeaModelCopyService(SupplierUploadWorkflow):
                             stage = "colour_attribute"
                             editor.set_attribute_values("Spalva", list(mapped_colour))
                         stage = "specifications"
-                        for name, value in {**template.specifications, "Lako užbaigimas": finish}.items():
+                        for name, value in self.copied_specifications(template, finish).items():
                             if editor.set_specification(name, value) is None:
                                 raise PimAutomationError(f"Specification {name!r} was not found")
                         stage = "description"

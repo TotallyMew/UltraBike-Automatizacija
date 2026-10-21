@@ -5,7 +5,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CaptionLabel, FlowLayout, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton, StrongBodyLabel
+from qfluentwidgets import BodyLabel, CaptionLabel, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton, StrongBodyLabel
+from .flow_layout import FlowLayout
 
 from GUI_Qt.styles.screen_theme import CARD_SPACING
 from GUI_Qt.styles.theme_config import get_dialog_table_style

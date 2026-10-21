@@ -6,6 +6,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 from Managers.PimboProductEditor import PimAiStepResult, PimAutomationError, PimPreparationResult, PimPreparationStatus, PimboProductEditor
 
@@ -18,7 +19,14 @@ def _clean(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 def normalize_sku(value):
-    return re.sub(r"[^A-Z0-9._-]", "", str(value or "").upper())
+    return re.sub(r"[^A-Z0-9._()/-]", "", str(value or "").upper())
+
+def sku_folder_name(value):
+    """Encode SKU separators for one local folder without changing its identity."""
+    sku = normalize_sku(value)
+    if sku in {"", ".", ".."}:
+        raise ValueError("A product folder needs a valid SKU")
+    return quote(sku, safe="()._-")
 
 def unique_skus(values):
     return tuple(dict.fromkeys(code for value in values if (code := normalize_sku(value))))
@@ -165,7 +173,7 @@ class SupplierUploadWorkflow:
             if progress:
                 progress(f'Warning — {message}')
         product: Any = None
-        image_root = Path(match.local_folder) if match.local_folder else Path(output_root) / normalize_sku(match.sku) if output_root is not None else None
+        image_root = Path(match.local_folder) if match.local_folder else Path(output_root) / sku_folder_name(match.sku) if output_root is not None else None
         using_local_package = bool(image_root and image_root.is_dir())
         resolved_match = match
         if using_local_package:

@@ -11,7 +11,8 @@ from Utilities.UploadResultsReport import result_record, upload_result_row, writ
 from PySide6.QtCore import QEvent, QPointF, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFileDialog, QHeaderView, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ComboBox, FlowLayout, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton, isDarkTheme
+from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ComboBox, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton, isDarkTheme
+from .flow_layout import FlowLayout
 
 from GUI_Qt.kross.workers import KrossUploadWorker
 from Managers.PimboProductEditor import PimPreparationResult, PimPreparationStatus

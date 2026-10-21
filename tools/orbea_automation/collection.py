@@ -12,7 +12,7 @@ from .features import DESCRIPTION_CAPTURE_VERSION
 from .image_store import link_image
 from .table_packages import geometry_layout_outdated, is_table_image, prune_obsolete_tables
 from .models import RunCancelled
-from .utils import canonicalize_url, relative_or_absolute
+from .utils import canonicalize_url, relative_or_absolute, product_source_key, image_source_key
 from .website import SPECIFICATIONS_CAPTURE_VERSION, product_matches
 from tools.orbea_table_image_downloader import AVAILABILITY_PROBE_VERSION, GEOMETRY_CAPTURE_VERSION
 
@@ -20,6 +20,15 @@ from tools.orbea_table_image_downloader import AVAILABILITY_PROBE_VERSION, GEOME
 def validate_product(product: Any, row: dict[str, Any]) -> None:
     if product.codes and not product_matches(product, row["sku"], row.get("title", "")):
         raise ValueError("The website product code does not match the Pimbo SKU")
+
+
+def fetch_row_product(website, row):
+    from .website import template_code
+    fetch_configuration = getattr(website, "fetch_configuration", None)
+    code = template_code(row.get("sku", ""))
+    if code and callable(fetch_configuration):
+        return fetch_configuration(row["catalogue_url"], code)
+    return website.fetch(row["catalogue_url"])
 
 
 def selected_downloads(config):
@@ -47,13 +56,22 @@ def missing_downloads(row, config, run_dir):
             if enabled and not stage_complete(stage, stages.get(stage, {}), run_dir)}
 
 
+def completed_package(row, config, run_dir):
+    """No pending files is only complete after the package metadata exists."""
+    if not row.get('local_folder'):
+        return False
+    folder = (Path(run_dir) / row['local_folder']).resolve()
+    return (folder.is_relative_to(Path(run_dir).resolve()) and (folder / 'orbea-product.json').is_file()
+            and not missing_downloads(row, config, run_dir))
+
+
 def collect_packages(service, website, config, checkpoint, reporter, token, log, *, rows=None, product_cache=None, photo_cache=None) -> None:
     product_cache = {} if product_cache is None else product_cache
     photo_cache = {} if photo_cache is None else photo_cache
     def fetch(row):
-        key = canonicalize_url(row["catalogue_url"])
+        key = product_source_key(row)
         if key not in product_cache:
-            product_cache[key] = website.fetch(row["catalogue_url"])
+            product_cache[key] = fetch_row_product(website, row)
         product = product_cache[key]
         validate_product(product, row)
         return product
@@ -126,7 +144,7 @@ def collect_packages(service, website, config, checkpoint, reporter, token, log,
                         status = "not_available"
                     note = " | ".join(photo_info["unavailable"])
                 else:
-                    record = checkpoint.images.get(canonicalize_url(row["catalogue_url"]), {})
+                    record = checkpoint.images.get(image_source_key(row), {})
                     if geometry_layout_outdated({**record, "files": [v.get("filename", "") for v in record.get("geometry_variants", [])]}):
                         raise RuntimeError("Geometry variants still use the old plain layout; recapture tables before packaging them")
                     states = {record.get("geometry_status"), record.get("size_guide_status")}
@@ -203,6 +221,8 @@ def collect_packages(service, website, config, checkpoint, reporter, token, log,
             "pimbo_product_id": row.get("product_id"), "pimbo_url": row.get("product_url"),
             "pimbo_product_name": row.get("title"), "orbea_url": row.get("catalogue_url"),
             "orbea_product_name": row.get("catalogue_model"), "match_method": row.get("match_method"),
+            "orbea_configuration_code": getattr(product, "configuration_code", "") or row.get("catalogue_configuration_code", ""),
+            "orbea_configuration_label": getattr(product, "configuration_label", "") or row.get("catalogue_configuration_label", ""),
             "status": row["collection_status"], "selected_stages": {
                 stage: enabled or stages.get(stage, {}).get("status") != "skipped"
                 for stage, enabled in selected.items()},
@@ -212,6 +232,8 @@ def collect_packages(service, website, config, checkpoint, reporter, token, log,
         service._log(log, f"{row['sku']}: {row['collection_status']} — {folder}")
         for error in errors:
             service._log(log, f"{row['sku']}: {error}")
+        for warning in warnings:
+            service._log(log, f"{row['sku']}: Warning: {warning}")
         reporter.emit("product_data", index, len(rows), f"{row['sku']}: {row['collection_status']}")
     checkpoint.data["product_data_completed"] = all(row.get("collection_status") in {"collected", "collected_with_warnings"}
         for row in checkpoint.results if row.get("status") == "code_match")

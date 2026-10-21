@@ -29,7 +29,7 @@ from Managers.PimboProductEditor import (
     PimboProductEditor,
 )
 from Utilities.TranslationHandler import TranslationHandler
-from tools.supplier_upload import SupplierUploadWorkflow
+from tools.supplier_upload import SupplierUploadWorkflow, sku_folder_name
 from .specifications import (
     KrossSpecificationPlan,
     build_kross_specification_plan,
@@ -54,9 +54,9 @@ def _clean(value: Any) -> str:
 
 
 def normalize_sku(value: str) -> str:
-    """Normalize supplier/presentation whitespace without changing the code."""
+    """Normalize presentation text while retaining punctuation used in Pimbo SKUs."""
 
-    return re.sub(r"[^A-Za-z0-9._-]", "", str(value or "").upper())
+    return re.sub(r"[^A-Za-z0-9._()/-]", "", str(value or "").upper())
 
 
 def is_kross_variant_sku(value: str) -> bool:
@@ -1380,7 +1380,7 @@ class KrossAutomationService(SupplierUploadWorkflow):
         selected = options or KrossWorkflowOptions()
         self._upload_target = match
         def persist(result):
-            folder = Path(result.match.local_folder) if result.match.local_folder else Path(output_root) / normalize_sku(result.match.sku) if output_root else None
+            folder = Path(result.match.local_folder) if result.match.local_folder else Path(output_root) / sku_folder_name(result.match.sku) if output_root else None
             if folder is not None and folder.is_dir():
                 try:
                     atomic_write_json(folder / "kross-upload-result.json", result_record(result))
@@ -1436,7 +1436,7 @@ class KrossAutomationService(SupplierUploadWorkflow):
 
     @staticmethod
     def _package_folder(output_root: Path, sku: str) -> Path:
-        return Path(output_root) / normalize_sku(sku)
+        return Path(output_root) / sku_folder_name(sku)
 
     @staticmethod
     def _local_product_photo_is_uploadable(path: Path) -> bool:

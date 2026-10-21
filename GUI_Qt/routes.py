@@ -69,6 +69,8 @@ ROUTES = (
               _lazy("GUI_Qt.screens.OrbeaScreen", "OrbeaScreen", "orbea_screen")),
     RouteSpec("kross", "nav.kross", "operations", FluentIcon.ROBOT,
               _lazy("GUI_Qt.screens.KrossScreen", "KrossScreen", "kross_screen")),
+    RouteSpec("factor", "nav.factor", "operations", FluentIcon.ROBOT,
+              _lazy("GUI_Qt.screens.FactorScreen", "FactorScreen", "factor_screen")),
     RouteSpec("account", "nav.account", "system", FluentIcon.PEOPLE,
               _lazy("GUI_Qt.screens.AccountScreen", "AccountScreen", "account_screen")),
     RouteSpec("settings", "nav.settings", "system", FluentIcon.SETTING,

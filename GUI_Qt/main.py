@@ -38,6 +38,8 @@ def _set_windows_appusermodel_id(app_id: str) -> None:
 
 def main():
     """Main application entry point"""
+    from Utilities.CrashDiagnostics import install_crash_diagnostics
+    install_crash_diagnostics()
 
     # Helps Windows taskbar icon + grouping (especially for pinned shortcuts)
     _set_windows_appusermodel_id("UltraBike_Automatizacija")

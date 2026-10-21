@@ -323,9 +323,10 @@ class PimboChoiceMixin:
         self._click(button)
         return True
 
-    def _replace_choices(self, name, choices, categories=False):
+    def _replace_choices(self, name, choices, categories=False, *, section_open=False):
         self._assert_bound_product()
-        self.open_section("general" if categories else "attributes")
+        if not section_open:
+            self.open_section("general" if categories else "attributes")
         self._wait_until(lambda: self._choice_field(name, categories), f"Choice field {name!r} was not found")
 
         def current_values():
@@ -370,3 +371,12 @@ class PimboChoiceMixin:
         # The copy service excludes source Spalva and supplies only the target's
         # explicitly mapped colour here. It must use the same verified dropdown.
         return self._replace_choices(name, [{"id": "", "label": value} for value in values])
+
+    def set_attributes(self, values):
+        """Update a set of attributes with one tab visit and verified dropdowns."""
+        self._assert_bound_product()
+        if not values:
+            return {}
+        self.open_section("attributes")
+        return {name: self._replace_choices(name, [{"id": "", "label": value} for value in choices],
+                    section_open=True) for name, choices in values.items()}

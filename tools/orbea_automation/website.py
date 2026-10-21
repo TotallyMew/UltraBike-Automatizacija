@@ -7,21 +7,27 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
+from urllib3.exceptions import ReadTimeoutError, MaxRetryError
 
 from bs4 import BeautifulSoup
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.common.exceptions import ElementClickInterceptedException, TimeoutException, WebDriverException
+from selenium.common.exceptions import (ElementClickInterceptedException, TimeoutException, WebDriverException,
+    InvalidSessionIdException, NoSuchWindowException)
 
 from .catalogue import CatalogueEntry, MatchResult, model_key, normalize_code
 from .component_values import normalize_component_specifications
 from .features import feature_description_html, read_feature_description
-from .models import RunCancelled
+from .models import RunCancelled, OrbeaDownloadSessionError
 from .photos import _json_assignment, normalize_orbea_product_url
 
 SPECIFICATIONS_CAPTURE_VERSION = 2
-WEBSITE_LOOKUP_VERSION = 2
+WEBSITE_LOOKUP_VERSION = 3
+# Code lookup retains full regional coverage. Name discovery is a small,
+# separate fallback, never another exhaustive tour of every country's models.
+MODEL_SEARCH_REGION_LIMIT = 3
+CONFIGURATION_PAGE_LIMIT = 3
 
 
 def template_code(sku: str) -> str:
@@ -107,6 +113,8 @@ class WebsiteProduct:
     description_source: str = "page"
     specifications_error: str = ""
     specifications_source: str = "legacy_components"
+    configuration_code: str = ""
+    configuration_label: str = ""
 
 
 class OrbeaAccessError(RuntimeError):
@@ -370,6 +378,7 @@ class OrbeaWebsiteClient:
         self.timeout = timeout
         self.access_timeout = access_timeout
         self.access_progress: Callable[[bool, str], None] | None = None
+        self.lookup_progress: Callable[[str], None] | None = None
         self.collect_description = True
         self.collect_specifications = True
         self._driver = None
@@ -377,6 +386,13 @@ class OrbeaWebsiteClient:
         self.regions: tuple[str, ...] = ()
         self._matches: dict[str, MatchResult] = {}
         self._searched = False
+        self._configuration_matches = {}
+        self._configuration_pages = set()
+        self._configuration_page_errors = {}
+        self._configuration_attempts = {}
+        self._candidate_products = {}
+        self._model_searches = {}
+        self._model_search_errors = {}
 
     def _check(self):
         cancelled = getattr(self.cancellation, "is_cancelled", None) or getattr(self.cancellation, "is_set", None)
@@ -389,12 +405,22 @@ class OrbeaWebsiteClient:
         if self._driver is None:
             self._driver = self.driver_factory()
             self._driver.set_page_load_timeout(self.timeout)
+            # Selenium's default transport timeout is 120 seconds. A stalled
+            # renderer must not strand every subsequent product for that long.
+            transport = getattr(getattr(self._driver, 'command_executor', None), '_client_config', None)
+            if transport is not None:
+                transport.timeout = max(45, self.timeout + 10)
+            if callable(getattr(self._driver, 'set_script_timeout', None)):
+                self._driver.set_script_timeout(max(45, self.timeout + 10))
         return self._driver
 
     def close(self):
         driver, self._driver = self._driver, None
         if driver is not None:
             try:
+                transport = getattr(getattr(driver, 'command_executor', None), '_client_config', None)
+                if transport is not None:
+                    transport.timeout = 5
                 driver.quit()
             except Exception:
                 pass
@@ -407,6 +433,16 @@ class OrbeaWebsiteClient:
                 self.access_progress(waiting, message)
             except Exception:
                 pass
+
+    def _lookup_progress(self, message: str) -> None:
+        self._check()
+        if self.lookup_progress is not None:
+            self.lookup_progress(message)
+
+    def _raise_session_error(self, error):
+        if isinstance(error, (InvalidSessionIdException, NoSuchWindowException)):
+            self._check()
+            raise OrbeaDownloadSessionError(f"An Orbea browser stopped responding: {error}") from error
 
     def _source(self) -> str:
         self._check()
@@ -460,11 +496,28 @@ class OrbeaWebsiteClient:
             except OrbeaAccessError:
                 self._page_soup()
             else:
+                current, target = urlsplit(self.driver.current_url), urlsplit(url)
+                ready = soup.select_one('#product-bike-detail[x-init]')
+                if (current.hostname == target.hostname and current.path.rstrip('/') == target.path.rstrip('/')
+                        and ready and soup.select_one('h1')):
+                    # The configurator is present; only a background asset is
+                    # late. Validate its exact code normally after this returns.
+                    self.driver.execute_script('window.stop();')
+                    return
                 raise
 
     def _read_product_page(self, url: str) -> WebsiteProduct:
-        self._navigate(url)
-        return self.wait_for_product()
+        for attempt in range(2):
+            try:
+                self._navigate(url)
+                return self.wait_for_product()
+            except (TimeoutException, ReadTimeoutError, MaxRetryError) as error:
+                self._check()
+                if attempt:
+                    raise
+                if not isinstance(error, TimeoutException):
+                    self.close()
+                self._lookup_progress(f'Retrying timed-out Orbea page once: {url}')
 
     def wait_for_product(self) -> WebsiteProduct:
         def product_heading(driver):
@@ -490,9 +543,10 @@ class OrbeaWebsiteClient:
                     if description is not None:
                         product = replace(product, description_html=description,
                             description_source="feature_dialog" if description else "not_available", page_html=self.driver.page_source)
-                except (RunCancelled, OrbeaAccessError):
+                except (RunCancelled, OrbeaAccessError, OrbeaDownloadSessionError):
                     raise
                 except Exception as error:
+                    self._raise_session_error(error)
                     product = replace(product, description_html="", description_error=f"Features dialog: {type(error).__name__}: {error}")
             if self.collect_specifications and not product.specifications_text:
                 def check_components():
@@ -503,14 +557,69 @@ class OrbeaWebsiteClient:
                     if specifications is not None:
                         product = replace(product, specifications_text=specifications,
                             specifications_source="standard_configuration" if self.driver.find_elements(By.CSS_SELECTOR, STANDARD_CONFIGURATION_BUTTON) else "legacy_components")
-                except (RunCancelled, OrbeaAccessError):
+                except (RunCancelled, OrbeaAccessError, OrbeaDownloadSessionError):
                     raise
                 except Exception as error:
+                    self._raise_session_error(error)
                     product = replace(product, specifications_error=f"Components dialog: {type(error).__name__}: {error}")
             self._products[url] = product
         return self._products[url]
 
-    def read_default_custom_photos(self, url, output_dir, *, asset_root=None, log=None):
+    def fetch_configuration(self, url: str, code: str) -> WebsiteProduct:
+        """Read components and image metadata for the exact published model."""
+        from .configurations import published_configurations, configuration_specifications
+        product = self.fetch(url)
+        models = published_configurations(product.page_html)
+        if not models:
+            # Older pages have no related-model payload; retain normal exact-code validation.
+            if not product_matches(product, code, ""):
+                raise ValueError(f"The Orbea page does not publish model {code}")
+            return product
+        model = next((model for model in models if model.code == template_code(code)), None)
+        if model is None:
+            raise ValueError(f"The Orbea configurator does not publish selectable model {code}")
+        specs = configuration_specifications(model)
+        missing_components = not specs and model.code != model.default_code
+        return replace(product, name=model.name, codes=(model.code,),
+            specifications_text=normalize_component_specifications(specs) if specs else "" if missing_components else product.specifications_text,
+            specifications_error=(f"Published components are missing for alternate Orbea model {model.code}" if missing_components
+                                  else "" if specs else product.specifications_error),
+            specifications_source="published_configuration" if specs else product.specifications_source,
+            configuration_code=model.code, configuration_label=model.label)
+
+    def _select_configuration(self, code):
+        """Use the visible model selector for Custom image rendering."""
+        if not code:
+            return
+        from .configurations import select_configuration
+        select_configuration(self.driver, template_code(code), timeout=self.timeout, check=self._check)
+
+    def read_default_custom_photos(self, url, output_dir, *, asset_root=None, log=None, model_code=""):
+        from .custom_photos import custom_capture_slot
+        with custom_capture_slot(self._check, log):
+            try:
+                for attempt in range(2):
+                    try:
+                        return self._read_default_custom_photos(url, output_dir, asset_root=asset_root, log=log, model_code=model_code)
+                    except (MemoryError, ReadTimeoutError, MaxRetryError):
+                        if attempt:
+                            raise
+                        self._check()
+                        if log:
+                            log('Restarting the owned Orbea browser once after a stalled Custom photo renderer')
+                        self.close()
+                        import gc
+                        gc.collect()
+            finally:
+                # Your Design can leave hundreds of large canvases alive.
+                # Drop the document before another browser starts rendering.
+                if self._driver is not None:
+                    try:
+                        self._driver.get('about:blank')
+                    except Exception:
+                        pass
+
+    def _read_default_custom_photos(self, url, output_dir, *, asset_root=None, log=None, model_code=""):
         from .custom_photos import CustomDesignAlreadySelected, CustomDesignNotReady, capture_default_design, save_default_design
         self._check()
         url = normalize_orbea_product_url(url)
@@ -520,20 +629,25 @@ class OrbeaWebsiteClient:
             current = ''
         if current != url:
             self._read_product_page(url)
+        self._select_configuration(model_code)
         def check():
             self._check()
-            self._page_soup()
+            # Readiness is checked through the configurator's small metadata
+            # snapshot. Serializing/parsing the whole gallery DOM every 250ms
+            # retains a large amount of transient data for no useful purpose.
         try:
-            snapshot = capture_default_design(self.driver, timeout=self.timeout, check=check)
+            snapshot = capture_default_design(self.driver, timeout=max(45, self.timeout), check=check, stream=True)
         except (CustomDesignAlreadySelected, CustomDesignNotReady):
             # Restore canonical defaults and retry a stalled page once. A
             # reload also removes any prior interactive paint changes.
             self._read_product_page(url)
-            snapshot = capture_default_design(self.driver, timeout=self.timeout, check=check, allow_selected_default=True)
+            self._select_configuration(model_code)
+            snapshot = capture_default_design(self.driver, timeout=max(45, self.timeout), check=check, allow_selected_default=True, stream=True)
         return save_default_design(snapshot, output_dir, asset_root=asset_root, log=log, check=self._check)
 
     def discover_regions(self) -> tuple[str, ...]:
         if not self.regions:
+            self._lookup_progress("Loading Orbea country/language sites")
             self._navigate(self.HOME)
 
             def regions_ready(driver):
@@ -549,6 +663,9 @@ class OrbeaWebsiteClient:
         """Use autocomplete only; no candidate product pages or feature dialogs."""
         if query != template_code(query):
             raise ValueError("Orbea searches must use a model code ending in TTCC")
+        return self._search_popup(query, home)
+
+    def _search_popup(self, query: str, home: str) -> tuple[SearchProduct, ...]:
         # A fresh document prevents a previous query's delayed results being
         # mistaken for this query. Region discovery supplies the first home.
         if self._searched or self.driver.current_url.rstrip('/') != home.rstrip('/'):
@@ -588,20 +705,89 @@ class OrbeaWebsiteClient:
         return WebDriverWait(self.driver, self.timeout, poll_frequency=0.1).until(
             results_ready, message=f"Orbea search results for {query} did not load")['results']
 
+    def _remember_candidates(self, results):
+        for result in results:
+            self._candidate_products.setdefault(result.url, result.name)
+
+    def lookup_configuration(self, sku, title="", *, candidates=()):
+        """A name locates a page; a published selectable code proves the match."""
+        from .configurations import configuration_search_key, published_configurations
+        query = template_code(sku)
+        if query in self._configuration_matches:
+            return self._configuration_matches[query]
+        build = configuration_search_key(title)
+        pages = {url: name for url, name in candidates
+                 if not build or configuration_search_key(name) == build}
+        for url, name in self._candidate_products.items():
+            if build and configuration_search_key(name) == build:
+                pages.setdefault(url, name)
+        year = re.search(r"\b(?:19|20)\d{2}\b", title)
+        scope = (build or query, year.group() if year else "")
+        attempted = self._configuration_attempts.setdefault(scope, set())
+        errors = []
+        for url, _name in pages.items():
+            self._check()
+            url = normalize_orbea_product_url(url)
+            if url in self._configuration_pages:
+                continue
+            if url in self._configuration_page_errors:
+                errors.append(f"{url}: {self._configuration_page_errors[url]}")
+                continue
+            if len(attempted) >= CONFIGURATION_PAGE_LIMIT:
+                break
+            attempted.add(url)
+            self._lookup_progress(f"Checking selectable models for {query}: {url} ({len(attempted)}/{CONFIGURATION_PAGE_LIMIT} pages)")
+            try:
+                product = self._read_product_page(url)
+                models = published_configurations(product.page_html)
+            except (RunCancelled, OrbeaAccessError, OrbeaDownloadSessionError):
+                raise
+            except Exception as error:
+                self._raise_session_error(error)
+                self._configuration_page_errors[url] = error
+                errors.append(f"{url}: {error}")
+                continue
+            for model in models:
+                entry = CatalogueEntry(model.code[:-4], model.code, model.name,
+                    year=model.product.get("year"), product_link=url,
+                    configuration_code=model.code, configuration_label=model.label)
+                self._configuration_matches.setdefault(model.code, MatchResult("code_match", "Orbea configurator code", entry,
+                    f"Published model selector: {model.label or model.code}"))
+            if query not in self._configuration_matches:
+                direct = website_code_match(product, sku, title)
+                if direct is not None:
+                    self._configuration_matches[query] = direct
+            self._configuration_pages.add(url)
+            if query in self._configuration_matches:
+                result = self._configuration_matches[query]
+                self._matches[query] = result
+                return result
+        if errors:
+            raise RuntimeError("Configuration page lookup is incomplete: " + " | ".join(errors)[:1200])
+        return None
+
     def lookup(self, sku: str, title: str = "") -> MatchResult:
         query = template_code(sku)
         if not query:
             return MatchResult("unmatched", "Orbea TTCC search", None, "The Pimbo SKU is not a recognised Orbea model/variant code")
+        if query in self._configuration_matches:
+            return self._configuration_matches[query]
         if query in self._matches:
             return self._matches[query]
+        from .configurations import configuration_search_key, model_search_query
+        search_name = model_search_query(title)
         errors = []
-        for home in self.discover_regions():
+        regions = self.discover_regions()
+        for region_index, home in enumerate(regions, 1):
             self._check()
+            self._lookup_progress(f"Code search {query}: country {region_index}/{len(regions)} — {home}")
             try:
                 results = self._search_results(query, home)
-            except (RunCancelled, OrbeaAccessError):
+                self._remember_candidates(results)
+            except (RunCancelled, OrbeaAccessError, OrbeaDownloadSessionError):
                 raise
             except Exception as error:
+                self._raise_session_error(error)
                 errors.append(f"{home}: {type(error).__name__}: {error}")
                 continue
             # Search can include fuzzy matches. Only the first exact code row
@@ -612,9 +798,53 @@ class OrbeaWebsiteClient:
                 match = MatchResult("code_match", "Orbea TTCC search", entry)
                 self._matches[query] = match
                 return match
+            if search_name and (region_index == 1 or results):
+                try:
+                    # Code autocomplete can reveal the right build in a later
+                    # country. Inspect it within the same three-page budget,
+                    # without starting another regional name-search tour.
+                    discovered = self.lookup_configuration(sku, title,
+                        candidates=((item.url, item.name) for item in results))
+                    if discovered:
+                        return discovered
+                except (RunCancelled, OrbeaAccessError, OrbeaDownloadSessionError):
+                    raise
+                except Exception as error:
+                    self._raise_session_error(error)
+                    errors.append(f"Known configuration pages: {type(error).__name__}: {error}")
+            if search_name and region_index <= MODEL_SEARCH_REGION_LIMIT:
+                try:
+                    key = (home, configuration_search_key(search_name))
+                    if key in self._model_search_errors:
+                        raise self._model_search_errors[key]
+                    if key not in self._model_searches:
+                        self._lookup_progress(f"Model-name fallback {search_name}: country {region_index}/{min(len(regions), MODEL_SEARCH_REGION_LIMIT)} — {home}")
+                        try:
+                            self._model_searches[key] = self._search_popup(search_name, home)
+                        except (RunCancelled, OrbeaAccessError, OrbeaDownloadSessionError):
+                            raise
+                        except Exception as error:
+                            self._raise_session_error(error)
+                            self._model_search_errors[key] = error
+                            raise
+                    candidates = self._model_searches[key]
+                    self._remember_candidates(candidates)
+                    discovered = self.lookup_configuration(sku, title,
+                        candidates=((item.url, item.name) for item in candidates))
+                    if discovered:
+                        return discovered
+                except (RunCancelled, OrbeaAccessError, OrbeaDownloadSessionError):
+                    raise
+                except Exception as error:
+                    self._raise_session_error(error)
+                    errors.append(f"{home} configuration discovery: {type(error).__name__}: {error}")
+            self._lookup_progress(f"No exact {query} in country {region_index}/{len(regions)}; continuing" if region_index < len(regions)
+                                  else f"Completed {len(regions)} country searches for {query}")
         if errors:
             raise RuntimeError("Regional lookup is incomplete: " + " | ".join(errors)[:1800])
-        match = MatchResult("unmatched", "Orbea TTCC search", None,
-                            f"No exact {query} result in {len(self.regions)} Orbea country/language sites")
+        note = f"No exact {query} result in {len(self.regions)} Orbea country/language sites"
+        if search_name:
+            note += f"; hidden-model discovery limited to {MODEL_SEARCH_REGION_LIMIT} countries and {CONFIGURATION_PAGE_LIMIT} exact-build pages"
+        match = MatchResult("unmatched", "Orbea TTCC search", None, note)
         self._matches[query] = match
         return match

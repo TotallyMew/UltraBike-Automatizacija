@@ -34,6 +34,23 @@ def slugify(value: str, fallback: str = "orbea-bike") -> str:
     return (value or fallback)[:80].rstrip("-")
 
 
+def product_source_key(row):
+    """A shared URL can publish several distinct model/component packages."""
+    from .website import template_code
+    url = canonicalize_url(row.get("catalogue_url", ""))
+    code = template_code(row.get("sku", ""))
+    return (url, code) if code else url
+
+
+def image_source_key(row):
+    """Checkpoint key for a rendered table, independent of its navigable URL."""
+    url = canonicalize_url(row.get("catalogue_url", ""))
+    code = str(row.get("catalogue_configuration_code") or "")
+    if url and re.fullmatch(r"[A-Z][A-Z0-9]{3}TTCC", code):
+        return url + "#orbea-model=" + code
+    return url
+
+
 def image_folder_name(model: str, canonical_url: str) -> str:
     digest = hashlib.sha1(canonical_url.encode("utf-8")).hexdigest()[:8]
     return f"{slugify(model)}--{digest}"

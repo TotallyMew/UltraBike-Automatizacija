@@ -1,11 +1,12 @@
 """Small presentation components for the Orbea workspace."""
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (Action, BodyLabel, CaptionLabel, CardWidget, CheckBox, ComboBox,
-    DropDownPushButton, FlowLayout, FluentIcon, LineEdit, PlainTextEdit,
+    DropDownPushButton, FluentIcon, LineEdit, PlainTextEdit,
     PrimaryPushButton, ProgressBar, PushButton, RoundMenu, isDarkTheme)
 from GUI_Qt.styles.screen_theme import CARD_MARGINS, CARD_SPACING, ROW_SPACING
 from GUI_Qt.styles.theme_config import get_text_color
 from .tabs import OrbeaDisclosure
+from .flow_layout import FlowLayout
 
 
 STATUS_LABELS = (
@@ -436,8 +437,9 @@ class ProgressPanel(_WorkflowPanel):
         screen._stage_label.setStyleSheet("font-size: 15px; font-weight: 600;")
         screen._eta_label = CaptionLabel("")
         screen._eta_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
-        screen._progress_stop_btn = PushButton(FluentIcon.CLOSE, "")
+        screen._progress_stop_btn = PushButton("")
         screen._progress_stop_btn.setObjectName("orbeaDangerAction")
+        screen._progress_stop_btn.setMinimumSize(100, 36)
         screen._progress_stop_btn.clicked.connect(screen.workflow_controller.request_stop)
         screen._progress_stop_btn.setVisible(False)
         status_row.addWidget(screen._stage_label, 1)
@@ -454,6 +456,7 @@ class ProgressPanel(_WorkflowPanel):
         layout.addWidget(screen._progress_label)
 
         stats = QGridLayout()
+        self._stats, self._stat_widgets, self._stats_columns = stats, [], 3
         stats.setHorizontalSpacing(CARD_SPACING)
         stats.setVerticalSpacing(ROW_SPACING)
         screen._stat_values: dict[str, BodyLabel] = {}
@@ -464,19 +467,31 @@ class ProgressPanel(_WorkflowPanel):
             stat_layout.setContentsMargins(8, 4, 8, 4)
             stat_layout.setSpacing(2)
             label = CaptionLabel("")
+            label.setWordWrap(True)
             label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
             value = BodyLabel("0")
             value.setStyleSheet("font-size: 20px; font-weight: 600;")
             stat_layout.addWidget(label)
             stat_layout.addWidget(value)
             stats.addWidget(widget, index // 3, index % 3)
+            self._stat_widgets.append(widget)
             screen._stat_labels[key] = label
             screen._stat_values[key] = value
         screen._collection_details = OrbeaDisclosure(screen)
         layout.addWidget(screen._collection_details)
         screen._collection_details.body_layout.addLayout(stats)
+        screen._collection_details.set_expanded(True)
+        from .collection_log import CollectionLogView
+        screen._log = CollectionLogView(screen)
+        layout.addWidget(screen._log, 1)
 
-        screen._log = PlainTextEdit()
-        screen._log.setReadOnly(True)
-        screen._log.setFixedHeight(140)
-        screen._collection_details.body_layout.addWidget(screen._log)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, '_stats'):
+            return
+        columns = 6 if self.width() >= 950 else 3
+        if columns != self._stats_columns:
+            self._stats_columns = columns
+            for index, widget in enumerate(self._stat_widgets):
+                self._stats.removeWidget(widget)
+                self._stats.addWidget(widget, index // columns, index % columns)

@@ -6,7 +6,7 @@ import inspect
 import re
 from pathlib import Path
 from typing import Any, Mapping
-from PySide6.QtCore import QObject, Slot
+from PySide6.QtCore import QObject, Slot, Qt
 
 
 def parse_code_prefixes(text: str) -> tuple[str, ...]:
@@ -195,8 +195,8 @@ class OrbeaWorkflowController(QObject):
             worker = job["worker"] = factory()
             setattr(owner, attribute, worker)
             for signal, callback in signals.items():
-                getattr(worker, signal).connect(callback)
-            worker.finished.connect(self._job_finished)
+                getattr(worker, signal).connect(callback, Qt.ConnectionType.QueuedConnection)
+            worker.finished.connect(self._job_finished, Qt.ConnectionType.QueuedConnection)
             if hasattr(self.main, "track_worker"):
                 record = self.main.track_worker(worker, kind, "orbea", **(details or {}))
                 job["operation_id"] = getattr(record, "id", None)

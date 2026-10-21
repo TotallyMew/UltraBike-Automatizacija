@@ -6,10 +6,10 @@ import threading
 
 from .catalogue import normalize_code
 from .checkpoint import RunCheckpoint
-from .collection import missing_downloads
+from .collection import missing_downloads, completed_package
 from .models import RunCancelled, OrbeaDownloadSessionError
 from .report import write_image_manifest, write_report
-from .utils import canonicalize_url
+from .utils import canonicalize_url, image_source_key
 
 
 def download_groups(rows):
@@ -63,13 +63,15 @@ class _CheckpointView(RunCheckpoint):
         """Merge only this task's rows and image records, including partial stages."""
         with self.owner.lock:
             target = self.owner.checkpoint
+            target.data['phase'] = self.data.get('phase', 'product_data')
             by_key = {row["row_key"]: row for row in target.results}
             for row in self.results:
                 if row.get("row_key") in self.keys:
                     original = by_key[row["row_key"]]
                     original.clear()
                     original.update(deepcopy(row))
-            for url in self.urls:
+            urls = self.urls | {image_source_key(row) for row in self.results if row.get("row_key") in self.keys}
+            for url in urls:
                 if url in self.images:
                     target.images[url] = deepcopy(self.images[url])
             if not self.data.get("website_lookup_completed", True):
@@ -152,6 +154,8 @@ class _DownloadQueue:
             self.claim_resource(website)
             owns_website = True
             child._website_client = website
+            website.collect_description = self.config.download_description
+            website.collect_specifications = self.config.download_specifications
             website.access_progress = lambda waiting, message: self.access_progress(number, waiting, message)
             while True:
                 with self.lock:
@@ -164,6 +168,7 @@ class _DownloadQueue:
                 try:
                     for row in view.download_rows:
                         child._check_cancelled(self.token)
+                        log(f"{row['sku']}: checking missing downloads")
                         child._collect_website_product(website, self.config, view, _QuietProgress(), self.token, log, row,
                             retry_failed=self.retry_failed, pending_by_url=self.pending_by_url,
                             product_cache=product_cache, photo_cache=photo_cache, refresh_reports=False)
@@ -182,7 +187,9 @@ class _DownloadQueue:
         finally:
             if owns_website:
                 try:
+                    log('Closing the owned Orbea download browser')
                     website.close()
+                    log('Orbea download browser closed')
                 except BaseException as error:
                     with self.lock:
                         self.errors.append(error)
@@ -210,14 +217,14 @@ class _DownloadQueue:
 
 
 def collect_parallel_packages(service, website, config, checkpoint, reporter, token, log, rows, *, pending_by_url, retry_failed):
-    """Keep lookup serial, then distribute independent model pages to owned threads."""
+    """After matching, distribute independent model pages to owned threads."""
     previous_driver = getattr(website, "_driver", None)
     website.close()
     service._website_client = None
     pending = []
     already_complete = []
     for row in rows:
-        if config.downloads_only and not missing_downloads(row, config, checkpoint.run_dir):
+        if completed_package(row, config, checkpoint.run_dir):
             if config.download_product_photos:
                 from .photo_packages import package_folder
                 package_folder(checkpoint, row)

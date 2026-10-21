@@ -91,7 +91,7 @@ def upload_result_row(match, record=None, *, brand=""):
         "Error": error, "Failed step": preparation.get("failed_stage") or "",
         "Pimbo URL": preparation.get("final_url") or getattr(match, "pimbo_product_url", ""),
         "Pimbo product ID": preparation.get("product_id") or getattr(match, "pimbo_product_id", ""),
-        "Source URL": getattr(match, "orbea_url", "") or getattr(match, "kross_url", ""),
+        "Source URL": getattr(match, "orbea_url", "") or getattr(match, "kross_url", "") or getattr(match, "factor_url", ""),
         "Local folder": getattr(match, "local_folder", ""), "Finished at": record.get("finished_at") or "",
     }
 

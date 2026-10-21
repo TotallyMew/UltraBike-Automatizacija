@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer, QUrl, Slot
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -41,7 +41,6 @@ from qfluentwidgets import (
     PushButton,
     ScrollArea,
     TitleLabel,
-    FlowLayout,
     isDarkTheme,
     qconfig,
 )
@@ -104,6 +103,7 @@ from GUI_Qt.orbea.workers import (
     OrbeaPhotoWorker, OrbeaRunWorker, OrbeaTableImageWorker,
 )
 from GUI_Qt.orbea.tabs import OrbeaDisclosure, OrbeaSectionPage, OrbeaSectionTabs
+from GUI_Qt.orbea.flow_layout import FlowLayout
 from GUI_Qt.orbea.upload import OrbeaUploadPanel
 from GUI_Qt.orbea.model_copy import OrbeaModelCopyPanel
 
@@ -239,7 +239,7 @@ class OrbeaScreen(ResponsiveWidget):
         self._action_panel = ActionPanel(self)
         self._workspace.side_layout.addWidget(self._action_panel)
         self._progress_panel = ProgressPanel(self)
-        self._workspace.side_layout.addWidget(self._progress_panel)
+        self._automation_layout.insertWidget(0, self._progress_panel)
         self._report_details = OrbeaDisclosure(self)
         self._report_details.hide()
         self._results_layout = self._report_details.body_layout
@@ -296,7 +296,7 @@ class OrbeaScreen(ResponsiveWidget):
         self._scroll.verticalScrollBar().setValue(0)
         if requested in {"progress", "results"}:
             self._collection_progress_card.setVisible(True)
-            QTimer.singleShot(0, lambda: self._scroll.ensureWidgetVisible(self._collection_progress_card))
+            QTimer.singleShot(0, lambda: self._scroll.ensureWidgetVisible(self._stage_label, 0, 24))
         if requested in {"photos", "descriptions"}:
             self._image_tool.set_expanded(requested == "photos")
             self._description_tool.set_expanded(requested == "descriptions")
@@ -1107,6 +1107,7 @@ class OrbeaScreen(ResponsiveWidget):
         self._open_excel_btn.setEnabled(False)
         self._open_folder_btn.setEnabled(False)
         self._log.clear()
+        self._log.set_run_folder(config.resume_run_dir)
         self._progress.setValue(0)
         self._switch_section("progress")
         self._set_busy(True)
@@ -1269,6 +1270,7 @@ class OrbeaScreen(ResponsiveWidget):
                               ("description", config.download_description), ("specifications", config.download_specifications)):
             self._collection_checkboxes()[key].setChecked(selected)
 
+    @Slot(object)
     def _on_progress(self, update):
         stage = str(_plain(_read(update, "stage", "phase", default="Running")) or "Running")
         message = str(_read(update, "message", "detail", default="") or "")
@@ -1276,6 +1278,10 @@ class OrbeaScreen(ResponsiveWidget):
         total = int(_read(update, "total", default=0) or 0)
         eta = _read(update, "eta_seconds", "eta", default=None)
         self._stage_label.setText(self._t(f"orbea.stage.{stage}", stage.replace("_", " ").title()))
+        self._log.stage = self._stage_label.text()
+        run_dir = _read(update, 'run_dir', default='')
+        if run_dir:
+            self._log.set_run_folder(run_dir)
         self._progress_label.setText(message or (f"{current:,} / {total:,}" if total else f"{current:,}"))
         self._progress.setValue(max(0, min(100, int(current * 100 / total)))) if total else self._progress.setValue(0)
         self._eta_label.setText(self._format_eta(eta))
@@ -1313,6 +1319,8 @@ class OrbeaScreen(ResponsiveWidget):
         self._workbook_path = Path(workbook) if workbook else None
         self._run_dir = Path(run_dir) if run_dir else (self._workbook_path.parent if self._workbook_path else None)
         if self._run_dir:
+            self._log.set_run_folder(self._run_dir)
+            self._log.flush()
             self._refresh_report_path(self._run_dir)
         self._update_counts(_read(result, "counts", default={}) or {})
         if self._workbook_path and self._workbook_path.exists():
@@ -1330,6 +1338,7 @@ class OrbeaScreen(ResponsiveWidget):
                 panel.table.blockSignals(False)
                 panel.update_state()
 
+    @Slot(object)
     def _on_partial_result(self, result):
         self._load_run_result(result)
         if self._run_operation_id and hasattr(self.main, "operation_tracker"):
@@ -1340,6 +1349,7 @@ class OrbeaScreen(ResponsiveWidget):
             )
         self._switch_section("results")
 
+    @Slot(object)
     def _on_result(self, result):
         self._load_run_result(result)
         cancelled = bool(_read(result, "cancelled", default=False))
@@ -1463,6 +1473,8 @@ class OrbeaScreen(ResponsiveWidget):
 
     def _set_busy(self, busy: bool):
         set_controls_locked(self, busy)
+        if not busy:
+            self._log.flush()
         if busy:
             self._collection_progress_card.show()
             self._stage_label.setText(self._t("orbea.starting", "Starting…"))
@@ -1984,6 +1996,7 @@ class OrbeaScreen(ResponsiveWidget):
         hours, minutes = divmod(minutes, 60)
         return f"ETA {hours}h {minutes:02d}m" if hours else f"ETA {minutes}m {secs:02d}s"
 
+    @Slot(str)
     def _append_log(self, message: str):
         if message:
             self._log.appendPlainText(str(message))
@@ -2113,6 +2126,7 @@ class OrbeaScreen(ResponsiveWidget):
             self._upload_panel.start.setStyleSheet(primary_style)
         if hasattr(self, "_model_copy_panel"):
             self._model_copy_panel.apply_theme(primary_style=primary_style, table_style=self._table.styleSheet())
+        self._log.apply_theme()
         self._style_filter_buttons()
 
     def _style_filter_buttons(self) -> None:
@@ -2162,7 +2176,8 @@ class OrbeaScreen(ResponsiveWidget):
         self._section_tabs.setTabText(1, self._t("orbea.tab.tools", "Extra tools"))
         self._section_tabs.setTabText(2, self._t("orbea.model_copy.title", "Model copying"))
         self._model_copy_panel.retranslate_ui()
-        self._collection_details.set_title(self._t("orbea.collection.log", "Collection details and log"))
+        self._collection_details.set_title(self._t("orbea.collection_log.totals", "Run totals"))
+        self._log.retranslate_ui()
         self._report_details.set_title(self._t("orbea.collection.report", "Collection report"))
         self._image_tool.set_title(self._t("orbea.tool.images", "Download images from a link"))
         self._description_tool.set_title(self._t("orbea.tool.descriptions", "Extract descriptions from a link"))

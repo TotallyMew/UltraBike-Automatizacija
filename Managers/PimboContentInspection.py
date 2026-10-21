@@ -11,16 +11,24 @@ const panel=arguments[0], wanted=arguments[1];
 const clean=v=>(v||'').replace(/\s+/g,' ').trim();
 const visible=n=>!!(n && n.getClientRects().length);
 if ([...panel.querySelectorAll('[aria-busy="true"],[data-loading="true"],.animate-pulse')].some(visible)) return null;
+let group=panel, count=null;
+if (wanted) {
 const headings=[...panel.querySelectorAll('span,label,h3,h4,[data-slot="card-title"]')]
   .filter(n=>visible(n) && clean(n.textContent).toLowerCase()===wanted && !n.querySelector('input,textarea'));
 if (headings.length!==1) return null;
 const heading=headings[0];
-let group=heading.parentElement;
+group=heading.parentElement;
 for (let depth=0; group && depth<5 && !group.querySelector('input[placeholder="Enter value..."],textarea[placeholder="Enter value..."]'); depth++) group=group.parentElement;
 if (!group) return null;
+count=[...heading.parentElement.querySelectorAll('span')].find(n=>n!==heading && /^\d+$/.test(clean(n.textContent)));
+}
 const inputs=[...group.querySelectorAll('input[placeholder="Enter value..."],textarea[placeholder="Enter value..."]')].filter(visible);
-const count=[...heading.parentElement.querySelectorAll('span')].find(n=>n!==heading && /^\d+$/.test(clean(n.textContent)));
 if (!inputs.length || (count && inputs.length!==Number(clean(count.textContent)))) return null;
+if (!wanted) {
+  const counts=[...panel.querySelectorAll('span')].filter(n=>visible(n) && /^\d+$/.test(clean(n.textContent)) &&
+    n.parentElement.querySelector('span.font-medium') && !n.parentElement.querySelector('input,textarea'));
+  if (counts.length && counts.reduce((total,n)=>total+Number(clean(n.textContent)),0)!==inputs.length) return null;
+}
 return inputs.map(input=>{
   let label=input.id ? [...group.querySelectorAll('label')].find(n=>n.htmlFor===input.id) : null;
   for (let parent=input.parentElement, depth=0; !label && parent && parent!==group && depth<5; parent=parent.parentElement,depth++) {
@@ -35,6 +43,15 @@ return inputs.map(input=>{
 
 
 class PimboContentInspectionMixin:
+    def read_specification_values(self):
+        """Read every labelled specification group after stable hydration."""
+        self.open_section("specifications")
+        rows = self._stable_content_fields(
+            lambda: self.driver.execute_script(GENERAL_SPECIFICATIONS_JS, self._active_panel(), None)
+            if self._active_panel() else [],
+            "Specification fields were missing, ambiguous or did not finish loading")
+        return {row["name"]: row["value"] for row in rows}
+
     def _stable_content_fields(self, read, message):
         signature, since = None, time.monotonic()
 

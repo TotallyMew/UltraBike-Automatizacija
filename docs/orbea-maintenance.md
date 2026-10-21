@@ -253,10 +253,28 @@ labels without connecting to live Pimbo.
 
 ## Verification
 
-The **Orbea download browsers** control beside the source download choices
-shares the 1–4 browser count with uploads and copying. Initial Pimbo scanning
-and Orbea URL lookup remain serial; selected public-site downloads use separate
-owned sessions for different model pages. A model's colour photos, native
+The **Orbea lookup and download browsers** control beside the source download
+choices shares the 1–4 browser count with uploads and copying. Initial Pimbo
+scanning stays in the connected browser. Orbea URL/code matching then runs in
+up to four owned public-site sessions, followed by the existing parallel
+downloads. One worker owns each TTCC and complete build/year, keeping colour,
+size, wheel-size and chainstay siblings together. Different trims remain
+independent. Regions are discovered once; parsed matches/configuration data are
+shared without sharing drivers. A final review can recover an earlier miss from
+a match another worker found. The three-country/three-page name fallback limit
+and full country coverage for exact code searches still apply.
+
+Lookup progress counts unique model codes, rather than charging each colour
+variant for another full search. Browser-numbered messages are immediately
+flushed to `website-lookup.log`. Each completed row is checkpointed under one
+lock; report writes use the merged main checkpoint. Resume shares both positive
+and completed negative TTCC results and can change the selected browser count.
+Access-check waits pause new lookup tasks while the user handles the visible
+check. Startup/access failures stop the queue; Stop keeps completed matches and
+each worker closes its own browser. No worker borrows or closes the Pimbo browser.
+
+Selected public-site downloads use separate owned sessions for different model
+pages after lookup workers have closed. A model's colour photos, native
 geometry configurations, CM size table and selected source text stay together.
 Shared URLs, SKUs and existing package folders belong to one task. Each session
 is created, used and closed by its own thread, with distinct browser profiles;
@@ -268,7 +286,10 @@ models from starting and retains completed stages for Resume/Missing; Refresh
 keeps its existing invalidation rules. Browser startup/access failures stop
 the queue and preserve the partial report. The count can change on Resume
 without invalidating saved matches. Offline concurrency coverage is in
-`test_orbea_parallel_downloads.py`.
+`test_orbea_parallel_downloads.py` and `test_orbea_parallel_lookups.py`. Lookup
+coverage exercises actual client search/cache logic with offline browser
+adapters, four overlapping workers, thread ownership, partial resume, negatives,
+selection scope, startup/access failure and the matching-to-download handoff.
 
 **Publish products: Draft → Published** is an optional Pimbo workflow stage,
 disabled by default. It forces Save and runs last, after both content and
@@ -308,3 +329,42 @@ uses that path. Further updates stay in the copy, preserving the workbook
 the operator has open, including subsequent manual edits. Reading a source
 workbook uses its last saved contents; unsaved changes in Excel are not visible
 to the app.
+
+The 21 October resume repairs keep already-downloaded files and completed
+regional results. Resume skips complete product packages before opening their
+pages, retries missing/error stages, and reviews saved misses against verified
+parent pages. Yearless RALLON/ONNA titles drop known colour suffixes while
+retaining the full build, so RALLON DH/ENDURO 450 models can recover from their
+442 parent. No lookup-version bump or new regional sweep is required.
+
+Custom galleries use a single cancellable capture slot across download workers;
+other model data and standard-photo jobs can continue. Production capture
+exports, validates, saves and explicitly closes one full-resolution view at a
+time. A temporary staging directory keeps an incomplete gallery out of the
+published photo package. Closing the gallery document releases Firefox canvas
+memory; allocation/transport failures get one fresh owned-browser attempt.
+Standard photo layer caches are bounded to 96 MiB between views. Missing
+component selections still require review and never borrow a different model's
+components. Navigation retries once; an already-loaded matching product document
+can survive a timeout caused by background assets.
+
+Every service run appends timestamped, flushed messages and photo-error
+tracebacks to `run.log` in its run folder, including browser cleanup. Orbea UI
+callbacks are explicitly queued to the Qt thread, with registered progress/log/
+result slots. `logs/native-crash.log` in the application data directory records
+Python thread stacks for native faults. Windows' original PySide crash report
+does not by itself prove its exact cause; concurrent callback regression coverage
+and crash diagnostics are required before claiming that failure is eliminated.
+
+Collection/scan progress uses the upload run logger's presentation in a
+full-width card above setup: timestamp, level, SKU, browser, phase and readable
+message, with level/product/browser filters, text search, sorting, auto-scroll,
+filtered copying and saved-log access. Technical traces are collapsed until
+selected. Rendering is batched and reuses rows; the view keeps 10,000 recent
+entries and renders at most 2,500 while `run.log` retains the complete run.
+RunProgress carries the current run directory so Open log works during a run.
+Warning causes are logged next to product outcomes. The Orbea Fluent flow-layout
+wrapper drops QWidgetItems already deleted by Qt before handling layout/style
+events, fixing the reproduced theme/teardown failure without changing live
+widget ownership. Tests cover filters, copy/details, rolling history, concurrent
+GUI callbacks, wide/narrow layout, themes and deleted-item cleanup.

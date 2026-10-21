@@ -14,7 +14,7 @@ from openpyxl.utils import get_column_letter
 
 from .checkpoint import RunCheckpoint, utc_now, WORKBOOK_NAME, MANIFEST_NAME
 from Utilities.ExportFiles import atomic_save_workbook, replace_generated_export
-from .utils import canonicalize_url
+from .utils import canonicalize_url, image_source_key
 
 
 NAVY = "17365D"
@@ -77,7 +77,7 @@ RAW_HEADERS = (
 
 def _image_record(checkpoint: RunCheckpoint, result: dict[str, Any]) -> dict[str, Any]:
     record = checkpoint.images.get(
-        canonicalize_url(result.get("catalogue_url", "")), {}
+        image_source_key(result), {}
     )
     if record:
         return record
@@ -351,7 +351,7 @@ def _summary_sheet(workbook: Workbook, checkpoint: RunCheckpoint) -> Any:
             ),
         ),
         ("Excluded", result_counts["excluded"]),
-        ("Unique matched Orbea URLs", len(checkpoint.images)),
+        ("Matched Orbea table sources", len(checkpoint.images)),
     ]
     summary_rows.extend(sorted(image_counts.items()))
 
@@ -408,6 +408,15 @@ def write_report(checkpoint: RunCheckpoint) -> Path:
         match_rows,
         (18, 58, 20, 10, 52) + ((18,) if source_marks is not None else ()),
     )
+    configuration_rows = [
+        (row.get("sku", ""), row.get("title", ""), row.get("catalogue_code", ""),
+         row.get("catalogue_configuration_label", ""), row.get("catalogue_url", ""), row.get("match_method", ""))
+        for row in checkpoint.results if row.get("status") == "code_match" and row.get("catalogue_configuration_code")
+    ]
+    if configuration_rows:
+        _make_data_sheet(workbook, "Configurator Matches",
+            ("Variant SKU", "Pimbo Product", "Catalogue Code", "Frame selection", "Orbea URL", "Match Method"),
+            configuration_rows, (18, 80, 20, 25, 60, 30))
     review = _make_data_sheet(
         workbook,
         "Review",

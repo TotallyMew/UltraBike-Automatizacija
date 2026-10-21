@@ -148,6 +148,7 @@ class RunProgress:
     counts: Mapping[str, int] = field(default_factory=dict)
     elapsed_seconds: float = 0.0
     eta_seconds: float | None = None
+    run_dir: str = ""
 
 
 @dataclass(frozen=True)

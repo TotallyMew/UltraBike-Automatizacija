@@ -66,6 +66,8 @@ class CatalogueEntry:
     identifiers: str = ""
     unique_model_id: str = ""
     regional_listings: int = 0
+    configuration_code: str = ""
+    configuration_label: str = ""
 
     @property
     def model_key(self) -> str:
@@ -90,6 +92,8 @@ class MatchResult:
                 "catalogue_subcategory": "",
                 "catalogue_url": "",
                 "catalogue_unique_model_id": "",
+                "catalogue_configuration_code": "",
+                "catalogue_configuration_label": "",
             }
         entry = self.entry
         return {
@@ -101,6 +105,8 @@ class MatchResult:
             "catalogue_subcategory": entry.subcategory,
             "catalogue_url": entry.product_link,
             "catalogue_unique_model_id": entry.unique_model_id,
+            "catalogue_configuration_code": entry.configuration_code,
+            "catalogue_configuration_label": entry.configuration_label,
         }
 
 
