@@ -38,10 +38,14 @@ _qt_runtime_binaries = [
 _datas = [
     (str(ROOT / "Assets" / "Translations" / "*.txt"), "Assets/Translations"),
     (str(ROOT / "Assets" / "i18n" / "*.json"), "Assets/i18n"),
-    (str(ROOT / "Assets" / "orbea_colour_attributes.json"), "Assets"),
     (str(ROOT / "Assets" / "Sounds" / "*.wav"), "Assets/Sounds"),
     (str(ROOT / "VERSION.txt"), "."),
 ]
+
+# Optional Orbea colour-attribute catalogue (handled gracefully at runtime if absent)
+_orbea_colour_catalogue = ROOT / "Assets" / "orbea_colour_attributes.json"
+if _orbea_colour_catalogue.exists():
+    _datas.append((str(_orbea_colour_catalogue), "Assets"))
 
 # Optional icon (won't fail if missing)
 _icon = ROOT / "Assets" / "app.ico"
