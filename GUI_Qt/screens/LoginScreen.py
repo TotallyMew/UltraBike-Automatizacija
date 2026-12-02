@@ -7,7 +7,8 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout
 from PySide6.QtCore import Qt, QTimer
 from qfluentwidgets import (
     LineEdit, PasswordLineEdit, ComboBox, PrimaryPushButton,
-    IndeterminateProgressRing, BodyLabel, TitleLabel, InfoBar, InfoBarPosition, CardWidget, isDarkTheme
+    IndeterminateProgressRing, BodyLabel, TitleLabel, InfoBar, InfoBarPosition,
+    CardWidget, isDarkTheme, qconfig,
 )
 
 from GUI_Qt.styles.theme_config import FONTS, SIZES, get_surface_color
@@ -25,11 +26,10 @@ class LoginScreen(QWidget):
         self.login_worker = None
 
         self._init_ui()
+        from GUI_Qt.widgets.workspace import connect_signal
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
 
-    def _init_ui(self):
-        """Initialize UI components"""
-
-        # Background to match the rest of the app
+    def _apply_theme(self, *_args):
         is_dark = isDarkTheme()
         bg_color = get_surface_color(is_dark, 'canvas')
         self.setStyleSheet(f"""
@@ -38,6 +38,10 @@ class LoginScreen(QWidget):
                 font-family: {FONTS['family']};
             }}
         """)
+
+    def _init_ui(self):
+        """Initialize UI components"""
+        self._apply_theme()
 
         # Main layout with proper centering
         main_layout = QVBoxLayout(self)
@@ -76,7 +80,9 @@ class LoginScreen(QWidget):
         self.email_label = BodyLabel("")
         email_label = self.email_label
         self.email_field = LineEdit()
+        self.email_label.setBuddy(self.email_field)
         self.email_field.textChanged.connect(self._check_form_valid)
+        self.email_field.returnPressed.connect(self._on_email_return_pressed)
 
         email_row_layout.addWidget(email_label)
         email_row_layout.addWidget(self.email_field)
@@ -91,7 +97,9 @@ class LoginScreen(QWidget):
         self.password_label = BodyLabel("")
         password_label = self.password_label
         self.password_field = PasswordLineEdit()
+        self.password_label.setBuddy(self.password_field)
         self.password_field.textChanged.connect(self._check_form_valid)
+        self.password_field.returnPressed.connect(self._on_login_clicked)
 
         password_row_layout.addWidget(password_label)
         password_row_layout.addWidget(self.password_field)
@@ -106,6 +114,7 @@ class LoginScreen(QWidget):
         self.browser_label = BodyLabel("")
         browser_label = self.browser_label
         self.browser_combo = ComboBox()
+        self.browser_label.setBuddy(self.browser_combo)
         self.browser_combo.addItems(["Chrome", "Firefox", "Edge"])
         self.browser_combo.setCurrentText(self.main.settings.get_browser_choice() or "Chrome")
 
@@ -124,7 +133,7 @@ class LoginScreen(QWidget):
 
         self.login_button = PrimaryPushButton("")
         self.login_button.setEnabled(False)
-        self.login_button.clicked.connect(self._handle_login)
+        self.login_button.clicked.connect(self._on_login_clicked)
 
         self.progress_ring = IndeterminateProgressRing()
         self.progress_ring.setFixedSize(SIZES['progress_ring_lg'], SIZES['progress_ring_lg'])
@@ -155,6 +164,26 @@ class LoginScreen(QWidget):
         self.setLayout(main_layout)
 
         self.retranslate_ui()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._focus_initial_field()
+        QTimer.singleShot(0, self._focus_initial_field)
+
+    def _focus_initial_field(self):
+        target = self.password_field if self.email_field.text().strip() else self.email_field
+        if target.isEnabled():
+            target.setFocus()
+
+    def _on_email_return_pressed(self):
+        if not self.password_field.text().strip():
+            self.password_field.setFocus()
+        else:
+            self._on_login_clicked()
+
+    def _on_login_clicked(self):
+        if self.login_button.isEnabled():
+            self._handle_login()
 
     def _use_saved_login(self):
         email, password = self.main.credential_manager.get_saved_credentials()

@@ -12,10 +12,10 @@ from selenium.common.exceptions import ElementClickInterceptedException, Element
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
-from .photos import _json_assignment
+from .constants import DESCRIPTION_CAPTURE_VERSION
+from .parsing import _json_assignment
 
 
-DESCRIPTION_CAPTURE_VERSION = 3
 FEATURE_BUTTON = 'button[aria-controls="feature-modules-dialog"]'
 FEATURE_DIALOG = '#feature-modules-dialog, [aria-labelledby="dialog-heading-feature-modules-dialog"]'
 

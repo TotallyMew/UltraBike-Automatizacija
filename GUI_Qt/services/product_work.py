@@ -11,9 +11,15 @@ def product_work_is_active(main, worker=None, session_manager=None):
     for driver in drivers:
         if driver is None:
             continue
-        if "/dashboard/products/" in str(driver.current_url or ""):
-            if PimboProductEditor(driver).is_dirty():
-                return True
+        try:
+            current_url = str(driver.current_url or "")
+            if "/dashboard/products/" in current_url:
+                if PimboProductEditor(driver).is_dirty():
+                    return True
+        except Exception:
+            # Dead/closed WebDriver sessions cannot hold active unsaved work;
+            # never let a Selenium RPC error crash GUI-thread tab guards.
+            continue
     return False
 
 

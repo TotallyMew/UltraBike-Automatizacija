@@ -31,6 +31,9 @@ warn-*.txt
 xref-*.html
 *.zip
 *.json
+!Assets/i18n/*.json
+!Assets/orbea_colour_attributes.json
+!latest.json
 # ==========================================
 # Virtual Environments
 # ==========================================
@@ -91,6 +94,8 @@ todo.txt
 # Local runtime/test data directories (DB/session written here during dev/frozen tests)
 _fresh_data/
 _fresh_data_frozen/
+out/
+output/
 
 # User-specific settings (often contains file paths / machine specifics)
 Config/Settings/settings.txt

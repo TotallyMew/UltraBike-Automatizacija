@@ -36,7 +36,7 @@ def slugify(value: str, fallback: str = "orbea-bike") -> str:
 
 def product_source_key(row):
     """A shared URL can publish several distinct model/component packages."""
-    from .website import template_code
+    from .parsing import template_code
     url = canonicalize_url(row.get("catalogue_url", ""))
     code = template_code(row.get("sku", ""))
     return (url, code) if code else url

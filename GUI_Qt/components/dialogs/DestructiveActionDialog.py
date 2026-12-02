@@ -33,7 +33,7 @@ class DestructiveActionDialog(MessageBox):
             parent: Parent widget
             tr_func: Translation function
         """
-        self.tr = tr_func if tr_func else lambda key, **kwargs: key
+        self._t = tr_func if tr_func else lambda key, **kwargs: key
 
         super().__init__(
             title=title,
@@ -43,7 +43,7 @@ class DestructiveActionDialog(MessageBox):
 
         # Set button text
         self.yesButton.setText(action_text)
-        self.cancelButton.setText(self.tr("confirm.cancel"))
+        self.cancelButton.setText(self._t("confirm.cancel"))
 
         # Style the action button as red/destructive
         focus = get_focus_color(isDarkTheme())

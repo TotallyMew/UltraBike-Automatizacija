@@ -18,24 +18,15 @@ from selenium.common.exceptions import (ElementClickInterceptedException, Timeou
 
 from .catalogue import CatalogueEntry, MatchResult, model_key, normalize_code
 from .component_values import normalize_component_specifications
+from .constants import SPECIFICATIONS_CAPTURE_VERSION, WEBSITE_LOOKUP_VERSION
 from .features import feature_description_html, read_feature_description
 from .models import RunCancelled, OrbeaDownloadSessionError
-from .photos import _json_assignment, normalize_orbea_product_url
+from .parsing import _json_assignment, normalize_orbea_product_url, template_code
 
-SPECIFICATIONS_CAPTURE_VERSION = 2
-WEBSITE_LOOKUP_VERSION = 3
 # Code lookup retains full regional coverage. Name discovery is a small,
 # separate fallback, never another exhaustive tour of every country's models.
 MODEL_SEARCH_REGION_LIMIT = 3
 CONFIGURATION_PAGE_LIMIT = 3
-
-
-def template_code(sku: str) -> str:
-    """Orbea model reference + TTCC, with size/colour removed from a variant."""
-    code = normalize_code(sku)
-    if re.fullmatch(r"[A-Z][A-Z0-9]{3}(?:[A-Z0-9]{4})?", code) and any(c.isdigit() for c in code[:4]):
-        return code[:4] + "TTCC"
-    return ""
 
 
 @dataclass(frozen=True)

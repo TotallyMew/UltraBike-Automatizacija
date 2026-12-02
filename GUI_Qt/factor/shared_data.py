@@ -6,6 +6,9 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, CheckBox, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton
 
+from GUI_Qt.styles.screen_theme import CARD_MARGINS
+from GUI_Qt.styles.theme_config import RADII
+from GUI_Qt.widgets import enable_table_copy
 from tools.factor_automation.model_copy import parse_codes
 from tools.factor_automation.shared_data import FactorSharedData, FactorSharedDataService
 
@@ -15,19 +18,20 @@ class FactorSharedDataPanel(CardWidget):
 
     def __init__(self, main, start_job, job_factory, selected_targets, *, service_factory=FactorSharedDataService):
         super().__init__()
-        self.main, self.tr = main, main.i18n.tr
+        self.setBorderRadius(RADII["md"])
+        self.main, self._t = main, main.i18n.tr
         self.start_job, self.job_factory = start_job, job_factory
         self.selected_targets, self.service_factory = selected_targets, service_factory
         self._labels = []
         self._hints = []
         self._last_result = None
         box = QVBoxLayout(self)
-        box.setContentsMargins(18, 18, 18, 18)
+        box.setContentsMargins(*CARD_MARGINS)
         box.setSpacing(10)
 
         def text(widget, key):
             self._labels.append((widget, key))
-            widget.setText(self.tr(key))
+            widget.setText(self._t(key))
             return widget
 
         box.addWidget(text(BodyLabel(), "factor.shared.title"))
@@ -81,14 +85,15 @@ class FactorSharedDataPanel(CardWidget):
         for column, width in ((0, 205), (1, 100), (2, 135)):
             self.results.setColumnWidth(column, width)
         self.results.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        enable_table_copy(self.results)
         box.addWidget(self.results)
         self._restore()
         self.retranslate_ui()
 
     def retranslate_ui(self):
         for widget, key in self._labels:
-            widget.setText(self.tr(key))
-        self.results.setHorizontalHeaderLabels([self.tr(key) for key in (
+            widget.setText(self._t(key))
+        self.results.setHorizontalHeaderLabels([self._t(key) for key in (
             "factor.column.sku", "factor.copy.status_column", "orbea.upload.report.column_step", "orbea.upload.report.column_message")])
         records = [self.results.item(row, 0).data(Qt.ItemDataRole.UserRole) for row in range(self.results.rowCount())]
         for record in records:
@@ -99,7 +104,7 @@ class FactorSharedDataPanel(CardWidget):
 
     def _resize_hints(self):
         if self.width() > 200:
-            width = self.width() - 36
+            width = self.width() - (CARD_MARGINS[0] + CARD_MARGINS[2])
             for label in self._hints:
                 label.setMinimumHeight(max(label.fontMetrics().height(), label.heightForWidth(width)))
 
@@ -127,7 +132,7 @@ class FactorSharedDataPanel(CardWidget):
         return get_data_dir() / "factor-shared-content"
 
     def _browse(self):
-        path, _ = QFileDialog.getOpenFileName(self, self.tr("factor.shared.browse"), self.geometry.text(),
+        path, _ = QFileDialog.getOpenFileName(self, self._t("factor.shared.browse"), self.geometry.text(),
             "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.tif *.tiff)")
         if path:
             self.geometry.setText(path)
@@ -136,7 +141,7 @@ class FactorSharedDataPanel(CardWidget):
         try:
             codes = self.selected_targets()
             if not codes:
-                raise ValueError(self.tr("factor.copy.select_required"))
+                raise ValueError(self._t("factor.copy.select_required"))
             self.skus.setPlainText("\n".join(dict.fromkeys(codes)))
         except Exception as error:
             self.failed.emit(str(error))
@@ -155,7 +160,7 @@ class FactorSharedDataPanel(CardWidget):
             root, force = self._root(), self.force.isChecked()
             self._last_result = None
             self.results.setRowCount(0)
-            self.status.setText(self.tr("factor.shared.running"))
+            self.status.setText(self._t("factor.shared.running"))
             job = self.job_factory(lambda worker: self.service_factory(self.main.driver).run(request, root,
                 force=force, cancellation=worker, progress=worker.progress_changed.emit, item_finished=worker.item_finished.emit))
             job.item_finished.connect(self._item_finished, Qt.ConnectionType.QueuedConnection)
@@ -170,8 +175,8 @@ class FactorSharedDataPanel(CardWidget):
         if row is None:
             row = self.results.rowCount()
             self.results.insertRow(row)
-        status = self.tr("factor.shared.status." + result["status"])
-        stage = self.tr("factor.shared.step." + result["stage"])
+        status = self._t("factor.shared.status." + result["status"])
+        stage = self._t("factor.shared.step." + result["stage"])
         for column, value in enumerate((result["sku"], status, stage, result["error"])):
             item = QTableWidgetItem(value)
             if column == 0:
@@ -187,7 +192,7 @@ class FactorSharedDataPanel(CardWidget):
 
     def _show_summary(self, result):
         values = [result["results"][sku] for sku in result["skus"] if sku in result["results"]]
-        self.status.setText(self.tr("factor.shared.summary").format(
+        self.status.setText(self._t("factor.shared.summary").format(
             saved=sum(item["status"] == "saved" for item in values), failed=sum(item["status"] == "failed" for item in values),
             skipped=sum(item["status"] == "duplicate" for item in values),
-            total=len(result["skus"])) + (" · " + self.tr("factor.shared.stopped") if result["cancelled"] else ""))
+            total=len(result["skus"])) + (" · " + self._t("factor.shared.stopped") if result["cancelled"] else ""))

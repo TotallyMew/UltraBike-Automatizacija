@@ -8,8 +8,26 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from typing import Callable, Optional
+from urllib.parse import urlparse
 
 import requests
+
+ALLOWED_UPDATE_HOSTS = frozenset({
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+
+
+def _validate_https_host(url: str, *, label: str, allowed_hosts: frozenset[str] | None = ALLOWED_UPDATE_HOSTS) -> None:
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(f"{label} must use HTTPS")
+    if allowed_hosts is not None:
+        host = parsed.hostname.lower()
+        if host not in allowed_hosts and not any(host.endswith(f".{allowed}") for allowed in allowed_hosts):
+            raise ValueError(f"{label} host '{host}' is not in the trusted update hosts allowlist")
 
 
 @dataclass(frozen=True)
@@ -54,15 +72,17 @@ def is_newer_version(current: str, candidate: str) -> bool:
     return cand > cur
 
 
-def fetch_update_manifest(url: str, timeout: float = 10.0) -> UpdateManifest:
-    # Enforce HTTPS for security - prevent MITM attacks
-    if not url.startswith('https://'):
-        raise ValueError("Update manifest URL must use HTTPS")
+def fetch_update_manifest(
+    url: str,
+    timeout: float = 10.0,
+    allowed_hosts: frozenset[str] | None = ALLOWED_UPDATE_HOSTS,
+) -> UpdateManifest:
+    # Enforce HTTPS + trusted host allowlist to prevent untrusted manifest injection
+    _validate_https_host(url, label="Update manifest URL", allowed_hosts=allowed_hosts)
 
     r = requests.get(url, timeout=timeout, verify=True)
     r.raise_for_status()
-    if not str(r.url).lower().startswith("https://"):
-        raise ValueError("Update manifest redirected to a non-HTTPS URL")
+    _validate_https_host(str(r.url), label="Update manifest redirect URL", allowed_hosts=allowed_hosts)
     data = r.json()
 
     version = str(data.get("version", "")).strip()
@@ -81,8 +101,7 @@ def fetch_update_manifest(url: str, timeout: float = 10.0) -> UpdateManifest:
     sha256_s = str(sha256).strip()
     if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256_s):
         raise ValueError("Update manifest 'sha256' must be a 64-character hexadecimal digest")
-    if not download_url.lower().startswith("https://"):
-        raise ValueError("Update download URL must use HTTPS")
+    _validate_https_host(download_url, label="Update download URL", allowed_hosts=allowed_hosts)
 
     notes_s = str(notes) if notes is not None else None
     return UpdateManifest(version=version, url=download_url, sha256=sha256_s, notes=notes_s)
@@ -205,24 +224,37 @@ def run_installer(installer_path: str, silent: bool = True) -> None:
     # This keeps the process alive through the UAC dialog, preventing orphaning
     if sys.platform == 'win32':
         import ctypes
+        from ctypes import wintypes
 
         # Join arguments for ShellExecuteW (skip first arg which is the exe path)
         params = " ".join(args[1:]) if len(args) > 1 else None
 
-        # ShellExecuteW with "runas" verb requests UAC elevation
-        # This is more robust than subprocess.Popen for installers
-        result = ctypes.windll.shell32.ShellExecuteW(
+        shell_execute = ctypes.windll.shell32.ShellExecuteW
+        shell_execute.argtypes = [
+            wintypes.HWND,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            ctypes.c_int,
+        ]
+        # Must be pointer-sized unsigned/void_p on x64 so bit-31 handles are
+        # never sign-extended negative and misclassified as <= 32.
+        shell_execute.restype = ctypes.c_void_p
+
+        result = shell_execute(
             None,           # hwnd - no parent window
-            "open",         # lpOperation - use "open" instead of "runas" since installer handles elevation
+            "open",         # lpOperation - installer manifest handles elevation
             installer_path, # lpFile - path to installer
             params,         # lpParameters - command-line args
             None,           # lpDirectory - use installer's directory
             1               # nShowCmd - SW_SHOWNORMAL (1)
         )
+        result_code = int(result or 0)
 
         # ShellExecuteW returns a value > 32 on success, <= 32 on error
-        if result <= 32:
-            raise RuntimeError(f"Failed to launch installer (error code: {result})")
+        if result_code <= 32:
+            raise RuntimeError(f"Failed to launch installer (error code: {result_code})")
     else:
         # Fallback for non-Windows platforms (shouldn't happen for this app)
         subprocess.Popen(args, close_fds=True)

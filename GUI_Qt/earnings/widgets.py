@@ -42,7 +42,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QProgressBar,
     QSizePolicy,
     QSpinBox,
@@ -83,6 +82,7 @@ from qfluentwidgets import (
 
 from GUI_Qt.styles.screen_theme import apply_screen_theme
 from GUI_Qt.styles.theme_config import (
+    get_quest_palette,
     COLORS,
     COMPONENT_COLORS,
     FONTS,
@@ -97,7 +97,9 @@ from GUI_Qt.styles.theme_config import (
     get_calendar_popup_style,
     get_form_dialog_style,
     get_form_input_style,
+    get_accent_colors,
     get_activity_heatmap_colors,
+    get_focus_color,
     get_selection_bg,
     get_status_text_color,
     get_subtle_border,
@@ -134,10 +136,11 @@ class EarningsChart(QWidget):
     def paintEvent(self, event):  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        text = QColor(COLORS["text_primary_dark"] if isDarkTheme() else COLORS["text_primary_light"])
-        secondary = QColor(get_text_color(isDarkTheme(), "secondary"))
-        accent = QColor(COLORS.get("primary", COLORS["space_indigo"]))
-        grid = QColor(COLORS["border_dark"] if isDarkTheme() else COLORS["border_light"])
+        dark = isDarkTheme()
+        text = QColor(COLORS["text_primary_dark"] if dark else COLORS["text_primary_light"])
+        secondary = QColor(get_text_color(dark, "secondary"))
+        accent = QColor(get_accent_colors(dark)["base"])
+        grid = QColor(COLORS["border_dark"] if dark else COLORS["border_light"])
         plot = self.rect().adjusted(54, 16, -16, -42)
         self._bar_rects = []
         if not self.data:
@@ -468,7 +471,8 @@ class GoalMilestoneBar(QProgressBar):
             fill_width = int(bounds.width() * self.value() / 1000)
             painter.fillRect(bounds.adjusted(0, 0, -(bounds.width() - fill_width), 0), flash)
 
-        notch = QColor("#FFFFFF" if isDarkTheme() else COLORS["space_indigo"])
+        white = get_quest_palette(isDarkTheme())["white"]
+        notch = QColor(white if isDarkTheme() else COLORS["space_indigo"])
         notch.setAlphaF(0.78 if isDarkTheme() else 0.56)
         painter.setPen(QPen(notch, 1.25))
         for milestone in self._milestones:
@@ -513,7 +517,8 @@ class QuestCheckpointBar(QProgressBar):
         super().paintEvent(event)
         painter = QPainter(self)
         bounds = self.rect().adjusted(1, 1, -1, -1)
-        marker = QColor("#FFFFFF" if isDarkTheme() else COLORS["space_indigo"])
+        white = get_quest_palette(isDarkTheme())["white"]
+        marker = QColor(white if isDarkTheme() else COLORS["space_indigo"])
         marker.setAlphaF(0.78 if isDarkTheme() else 0.48)
         painter.setPen(QPen(marker, 1.1))
         for fraction in (0.25, 0.50, 0.75, 1.0):
@@ -648,7 +653,7 @@ class QuestCelebrationOverlay(QWidget):
                 badge_rect = QRectF(center.x() - 92, center.y() - 22, 184, 44)
                 painter.setBrush(badge)
                 painter.drawRoundedRect(badge_rect, 14, 14)
-                painter.setPen(QColor("#FFFFFF"))
+                painter.setPen(QColor(get_quest_palette(isDarkTheme())["white"]))
                 font = painter.font()
                 font.setBold(True)
                 font.setPointSize(max(10, font.pointSize() + 2))
@@ -721,8 +726,9 @@ class ActivityMetricTile(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._background_color = QColor("#FFFFFF")
-        self._border_color = QColor("#E2E8F0")
+        palette = get_quest_palette(False)
+        self._background_color = QColor(palette["white"])
+        self._border_color = QColor(palette["slate_border"])
 
     @property
     def background_color(self) -> QColor:
@@ -814,11 +820,13 @@ class ActivityHeatmap(QWidget):
         self._axis_label_rects: tuple[QRectF, ...] = ()
         self._axis_start = "30 days ago"
         self._axis_today = "Today"
+        self._focused_index: int = -1
         self.setMinimumHeight(58)
         self.setMaximumHeight(64)
         self.setMinimumWidth(280)
         self.setMaximumWidth(16777215)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.retranslate_ui()
 
@@ -853,8 +861,39 @@ class ActivityHeatmap(QWidget):
                 for _ in range(self.DAYS - len(values))
             ] + values
         self._data = values
+        if self._focused_index >= len(self._data):
+            self._focused_index = len(self._data) - 1
         self._update_accessibility()
         self.update()
+
+    def _tooltip_text(self, index: int) -> str:
+        item = self._data[index]
+        count = int(item.get("count", 0))
+        key = (
+            "earnings.activity_tooltip.one"
+            if count == 1
+            else "earnings.activity_tooltip.many"
+        )
+        return self._tr(
+            key,
+            "{date}\n{count} SKU logged"
+            if count == 1
+            else "{date}\n{count} SKUs logged",
+            date=item.get("label", ""),
+            count=count,
+        )
+
+    def _show_cell_tooltip(self, index: int) -> None:
+        if not (0 <= index < len(self._data)):
+            return
+        if 0 <= index < len(self._cell_rects):
+            rect = self._cell_rects[index]
+            local_pos = QPoint(int(rect.center().x()), int(rect.top()))
+        else:
+            local_pos = QPoint(self.width() // 2, 0)
+        text = self._tooltip_text(index)
+        self.setAccessibleDescription(text.replace("\n", ": "))
+        QToolTip.showText(self.mapToGlobal(local_pos), text, self)
 
     def _update_accessibility(self) -> None:
         total = sum(int(item.get("count", 0)) for item in self._data)
@@ -875,13 +914,13 @@ class ActivityHeatmap(QWidget):
         maximum = max((int(item.get("count", 0)) for item in self._data), default=0)
         columns = math.ceil(max(1, len(self._data)) / self.ROWS)
         spacing = 3.0
-        available_width = max(1.0, self.width() - 2.0)
+        available_width = max(1.0, self.width() - 4.0)
         cell = min(
             18.0,
             max(6.0, (available_width - spacing * (columns - 1)) / columns),
         )
         grid_width = columns * cell + (columns - 1) * spacing
-        left = 1.0
+        left = 2.0
         top = 3.0
         self._cell_rects = []
 
@@ -898,6 +937,16 @@ class ActivityHeatmap(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             painter.drawRoundedRect(rect, 3, 3)
+
+        if self.hasFocus() and 0 <= self._focused_index < len(self._cell_rects):
+            focus_color = QColor(get_focus_color(dark))
+            painter.setPen(QPen(focus_color, 2.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(
+                self._cell_rects[self._focused_index].adjusted(-1.0, -1.0, 1.0, 1.0),
+                4,
+                4,
+            )
 
         painter.setPen(text)
         label_top = top + self.ROWS * cell + (self.ROWS - 1) * spacing + 5
@@ -921,27 +970,67 @@ class ActivityHeatmap(QWidget):
         point = event.position()
         for index, rect in enumerate(self._cell_rects):
             if rect.contains(point) and index < len(self._data):
-                item = self._data[index]
-                count = int(item.get("count", 0))
-                key = (
-                    "earnings.activity_tooltip.one"
-                    if count == 1
-                    else "earnings.activity_tooltip.many"
-                )
                 QToolTip.showText(
                     event.globalPosition().toPoint(),
-                    self._tr(
-                        key,
-                        "{date}\n{count} SKU logged"
-                        if count == 1
-                        else "{date}\n{count} SKUs logged",
-                        date=item.get("label", ""),
-                        count=count,
-                    ),
+                    self._tooltip_text(index),
                     self,
                 )
                 return
         QToolTip.hideText()
+
+    def focusInEvent(self, event):  # noqa: N802
+        if self._data and self._focused_index < 0:
+            self._focused_index = 0
+        self.update()
+        if 0 <= self._focused_index < len(self._data):
+            self._show_cell_tooltip(self._focused_index)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):  # noqa: N802
+        QToolTip.hideText()
+        self._update_accessibility()
+        self.update()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):  # noqa: N802
+        if not self._data:
+            super().keyPressEvent(event)
+            return
+        total = len(self._data)
+        key = event.key()
+        step = self.ROWS if self.ROWS > 1 else 7
+        if key in (
+            Qt.Key.Key_Left,
+            Qt.Key.Key_Right,
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_Home,
+            Qt.Key.Key_End,
+        ):
+            if self._focused_index < 0:
+                next_index = (
+                    total - 1
+                    if key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_End)
+                    else 0
+                )
+            elif key == Qt.Key.Key_Left:
+                next_index = max(0, self._focused_index - 1)
+            elif key == Qt.Key.Key_Right:
+                next_index = min(total - 1, self._focused_index + 1)
+            elif key == Qt.Key.Key_Up:
+                next_index = max(0, self._focused_index - step)
+            elif key == Qt.Key.Key_Down:
+                next_index = min(total - 1, self._focused_index + step)
+            elif key == Qt.Key.Key_Home:
+                next_index = 0
+            else:
+                next_index = total - 1
+            self._focused_index = next_index
+            self.update()
+            self._show_cell_tooltip(self._focused_index)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def leaveEvent(self, event):  # noqa: N802
         QToolTip.hideText()
@@ -1075,10 +1164,11 @@ class FluentCalendarWidget(QCalendarWidget):
         self._text_color = QColor(get_text_color(dark, "primary"))
         self._secondary_color = QColor(get_text_color(dark, "secondary"))
         self._tertiary_color = QColor(get_text_color(dark, "tertiary"))
-        self._selection_color = QColor(COLORS["lavender_grey"])
-        self._selection_text_color = QColor(COLORS["text_white"])
-        self._today_color = QColor(COLORS["lavender_grey"])
-        self._hover_color = QColor(COLORS["lavender_grey"])
+        accent_palette = get_accent_colors(dark)
+        self._selection_color = QColor(accent_palette["base"])
+        self._selection_text_color = QColor(accent_palette["text"])
+        self._today_color = QColor(accent_palette["base"])
+        self._hover_color = QColor(accent_palette["base"])
         self._hover_color.setAlphaF(0.20 if dark else 0.12)
 
         self.setStyleSheet(get_calendar_popup_style(dark, self.objectName()))

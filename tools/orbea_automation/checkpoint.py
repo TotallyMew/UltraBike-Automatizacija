@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from tools.pimbo_automation.checkpoint import atomic_write_json, file_sha256, utc_now
+from .constants import DESCRIPTION_CAPTURE_VERSION, SPECIFICATIONS_CAPTURE_VERSION
 from .models import OrbeaRunConfig, PimboFilterSpec
 
 
@@ -15,37 +14,6 @@ CHECKPOINT_VERSION = 2
 CHECKPOINT_NAME = "run_checkpoint.json"
 WORKBOOK_NAME = "orbea_matches.xlsx"
 MANIFEST_NAME = "image_manifest.csv"
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    for attempt in range(8):
-        try:
-            os.replace(temporary, path)
-            break
-        except PermissionError:
-            # Windows readers can briefly hold the checkpoint while the GUI
-            # updates progress. Retry the atomic replacement without changing ACLs.
-            if os.name != "nt" or attempt == 7:
-                raise
-            time.sleep(0.05 * (attempt + 1))
 
 
 def compatibility_for(config: OrbeaRunConfig) -> dict[str, Any]:
@@ -87,9 +55,6 @@ def create_run_directory(
 
 
 def _has_retryable_images(data: dict[str, Any]) -> bool:
-    from .features import DESCRIPTION_CAPTURE_VERSION
-    from .website import SPECIFICATIONS_CAPTURE_VERSION
-
     if data.get("compatibility", {}).get("download_description") and any(
         row.get("status") == "code_match" and row.get("collection_stages", {}).get("description", {}).get("capture_version") != DESCRIPTION_CAPTURE_VERSION
         for row in data.get("results", [])

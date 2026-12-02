@@ -15,6 +15,11 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from tools.pimbo_automation.specifications import (
+    SpecificationPlan as KrossSpecificationPlan,
+    sort_frame_sizes as sort_kross_frame_sizes,
+)
+
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", html.unescape(str(value or "")).replace("\xa0", " ")).strip()
@@ -37,14 +42,6 @@ class KrossNameSpecifications:
     color: str = ""
     finish: str = ""
     wheel_size: str = ""
-
-
-@dataclass(frozen=True)
-class KrossSpecificationPlan:
-    """Values to overwrite directly plus the safe source passed to MagicAI."""
-
-    values: tuple[tuple[str, str], ...]
-    magic_ai_source: str
 
 
 _FINISHES = {
@@ -87,52 +84,12 @@ def parse_kross_product_name(value: str) -> KrossNameSpecifications:
             color = color_and_finish
 
     wheel_matches = re.findall(
-        r"(?<!\d)(\d{2}(?:[.,]\d+)?)\s*(?:\"|″|&quot;|inches?)",
+        r"(?<!\d)(\d{2}(?:[.,]\d+)?)\s*(?:\"|″|''|&quot;|inches?)",
         name,
         flags=re.IGNORECASE,
     )
     wheel_size = f'{wheel_matches[-1]}"' if wheel_matches else ""
     return KrossNameSpecifications(model, color, finish, wheel_size)
-
-
-_SIZE_ORDER = {
-    "XXXS": 0,
-    "3XS": 0,
-    "XXS": 1,
-    "2XS": 1,
-    "XS": 2,
-    "S": 3,
-    "M": 4,
-    "L": 5,
-    "XL": 6,
-    "XXL": 7,
-    "2XL": 7,
-    "XXXL": 8,
-    "3XL": 8,
-    "4XL": 9,
-    "5XL": 10,
-}
-
-
-def sort_kross_frame_sizes(values: Iterable[str]) -> tuple[str, ...]:
-    """Deduplicate and sort frame sizes from XXXS through XXXL, then numbers."""
-
-    unique: dict[str, str] = {}
-    for value in values:
-        size = _clean(value)
-        if size:
-            unique.setdefault(size.casefold(), size)
-
-    def key(size: str) -> tuple[int, float, str]:
-        upper = size.upper()
-        if upper in _SIZE_ORDER:
-            return 0, float(_SIZE_ORDER[upper]), ""
-        numeric = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(?:CM|\"|″)?", upper)
-        if numeric:
-            return 1, float(numeric.group(1).replace(",", ".")), ""
-        return 2, 0.0, size.casefold()
-
-    return tuple(sorted(unique.values(), key=key))
 
 
 def parse_kross_specification_rows(value: str) -> tuple[tuple[str, str], ...]:
@@ -361,35 +318,26 @@ def build_kross_specification_plan(
     *,
     translator: Any = None,
 ) -> KrossSpecificationPlan:
-    """Build authoritative PIMBO values and a value-translated MagicAI source."""
+    """Pre-fill only name/size fields; leave component specifications to MagicAI."""
 
-    from Utilities.ProductDataSafety import SpecificationMap
-    direct_values: dict[str, str] = SpecificationMap()
     magic_ai_rows: list[str] = []
     for label, source_value in parse_kross_specification_rows(specification_text):
-        target = _translated_label(label, translator)
         if _fold(label) == "pedaly" and _fold(source_value) in _BAD_PEDAL_VALUES:
-            # Clear a stale PIMBO pedal value and keep the bad source away from
-            # MagicAI, which otherwise correctly fills an empty field with it.
-            direct_values["Pedalai"] = ""
+            # Keep invalid pedal source data away from MagicAI without changing
+            # the existing PIMBO pedal specification.
             continue
         translated_value = translate_kross_specification_value(source_value, translator)
         magic_ai_rows.append(f"{label}: {translated_value}")
-        if target:
-            direct_values[target] = translated_value
 
     parsed_name = parse_kross_product_name(product_name)
-    # These five fields are authoritative whenever this opt-in stage is run.
-    # Empty extracted values intentionally clear stale PIMBO values.
-    name_values = {
+    # These are the only fields managed by this opt-in pre-fill stage. Source
+    # component rows must never add fields or override the parsed title values.
+    direct_values = {
         "Modelis": parsed_name.model,
         "Spalva": parsed_name.color,
         "Lako užbaigimas": parsed_name.finish,
         "Ratų dydis": parsed_name.wheel_size,
     }
-    for name, value in name_values.items():
-        if name not in direct_values:
-            direct_values[name] = value
     sorted_sizes = sort_kross_frame_sizes(variant_sizes)
     if sorted_sizes:
         # Do not silently erase this field when a changed PIMBO Variants layout

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .checkpoint import atomic_write_json, file_sha256
+from tools.pimbo_automation.checkpoint import atomic_write_json, file_sha256
 
 ASSET_STORE_LOCK = threading.RLock()
 

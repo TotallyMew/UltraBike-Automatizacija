@@ -16,7 +16,7 @@ from PIL import Image
 from selenium.common.exceptions import ElementClickInterceptedException, TimeoutException
 from selenium.webdriver.support.ui import WebDriverWait
 
-from .checkpoint import atomic_write_json
+from tools.pimbo_automation.checkpoint import atomic_write_json
 from .image_store import OrbeaImageStore
 from .photos import MAX_IMAGE_BYTES, OrbeaPhotoRunResult, OrbeaPhotoService
 

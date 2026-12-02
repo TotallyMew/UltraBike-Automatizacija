@@ -8,6 +8,7 @@
 
 from pathlib import Path
 import PySide6
+from PyInstaller.utils.hooks import collect_submodules
 
 block_cipher = None
 
@@ -43,14 +44,36 @@ _datas = [
 ]
 
 # Optional icon (won't fail if missing)
-_icon = ROOT / "might work.ico"
+_icon = ROOT / "Assets" / "app.ico"
 _icon_path = str(_icon) if _icon.exists() else None
 
 # The EXE icon is embedded via EXE(icon=...), but the running Qt app also loads
 # the .ico at runtime to set the window/taskbar icon. Bundle it as data so
 # Utilities.ResourcePaths.resource_path() can find it in sys._MEIPASS.
 if _icon.exists():
-    _datas.append((str(_icon), "."))
+    _datas.append((str(_icon), "Assets"))
+
+_hiddenimports = sorted(
+    {
+        *collect_submodules("GUI_Qt.screens"),
+        *collect_submodules("GUI_Qt.orbea"),
+        *collect_submodules("GUI_Qt.kross"),
+        *collect_submodules("GUI_Qt.factor"),
+        *collect_submodules("GUI_Qt.earnings"),
+        *collect_submodules("GUI_Qt.settings"),
+        *collect_submodules("GUI_Qt.services"),
+        *collect_submodules("Managers.pimbo_editor"),
+        *collect_submodules("Managers.earnings"),
+        *collect_submodules("tools.pimbo_automation"),
+        *collect_submodules("tools.orbea_automation"),
+        *collect_submodules("tools.kross_automation"),
+        *collect_submodules("tools.factor_automation"),
+        "tools.pimbo_lock",
+        "tools.supplier_upload",
+        "tools.pinarello_image_downloader",
+        "tools.orbea_table_image_downloader",
+    }
+)
 
 
 a = Analysis(
@@ -58,65 +81,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=_qt_runtime_binaries,
     datas=_datas,
-    hiddenimports=[
-        # Authenticated screens are registered by module name and imported lazily.
-        "GUI_Qt.screens.TranslationsScreen",
-        "GUI_Qt.screens.EarningsScreen",
-        "GUI_Qt.screens.SpotifyScreen",
-        "GUI_Qt.screens.ProductLookupScreen",
-        "GUI_Qt.screens.FullHistoryScreen",
-        "GUI_Qt.screens.ActivityScreen",
-        "GUI_Qt.screens.SpecCheckerScreen",
-        "GUI_Qt.screens.NameGetterScreen",
-        "GUI_Qt.screens.CodeGetterScreen",
-        "GUI_Qt.screens.ProductNameGetterScreen",
-        "GUI_Qt.screens.BassoImageScreen",
-        "GUI_Qt.screens.PinarelloImageScreen",
-        "GUI_Qt.screens.CastelliUrlGetterScreen",
-        "GUI_Qt.screens.CastelliImageDownloaderScreen",
-        "GUI_Qt.screens.AbusUrlGetterScreen",
-        "GUI_Qt.screens.OakleyUrlGetterScreen",
-        "GUI_Qt.screens.AccountScreen",
-        "GUI_Qt.screens.SettingsScreen",
-        "GUI_Qt.screens.InfoScreen",
-        # The Orbea screen loads these services lazily after login. Keep them
-        # explicit so frozen builds include the complete workflow.
-        "GUI_Qt.screens.OrbeaScreen",
-        "GUI_Qt.screens.KrossScreen",
-        "GUI_Qt.screens.FactorScreen",
-        "GUI_Qt.factor.shared_data",
-        "tools.factor_automation.shared_data",
-        "GUI_Qt.factor.product_photos",
-        "tools.factor_automation.product_photos",
-        "GUI_Qt.kross.workers",
-        "tools.kross_automation",
-        "tools.kross_automation.dimensions",
-        "tools.kross_automation.service",
-        "tools.supplier_upload",
-        "tools.orbea_automation",
-        "tools.orbea_automation.catalogue",
-        "tools.orbea_automation.collection",
-        "tools.orbea_automation.features",
-        "tools.orbea_automation.checkpoint",
-        "tools.orbea_automation.descriptions",
-        "tools.orbea_automation.models",
-        "tools.orbea_automation.photos",
-        "tools.orbea_automation.photo_packages",
-        "tools.orbea_automation.custom_photos",
-        "tools.orbea_automation.pimbo",
-        "tools.orbea_automation.report",
-        "tools.orbea_automation.service",
-        "tools.orbea_automation.parallel_lookups",
-        "tools.orbea_automation.parallel_downloads",
-        "tools.orbea_automation.utils",
-        "tools.orbea_automation.website",
-        "tools.orbea_automation.upload",
-        "tools.orbea_automation.specifications",
-        "GUI_Qt.orbea.upload",
-        "GUI_Qt.orbea.collection_log",
-        "GUI_Qt.orbea.flow_layout",
-        "tools.orbea_table_image_downloader",
-    ],
+    hiddenimports=_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

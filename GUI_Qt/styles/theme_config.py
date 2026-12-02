@@ -995,3 +995,57 @@ def get_calendar_popup_style(is_dark: bool, object_name: str) -> str:
             font-weight: {FONTS['weight_medium']};
         }}
     """
+
+
+def get_danger_tint(is_dark: bool) -> str:
+    """Return a subtle semantic danger hover surface color."""
+    return "#442A32" if is_dark else "#FFF1F0"
+
+
+def get_quest_palette(is_dark: bool) -> dict[str, str]:
+    """Return semantic surface/border/track tokens for earnings quest widgets."""
+    return {
+        "card_bg": "#292D40" if is_dark else "#F7F6FB",
+        "surface": "#222C2A" if is_dark else "#F3FAF7",
+        "border": "#355C52" if is_dark else "#B8DFD0",
+        "track": "#303748" if is_dark else "#DDE6E2",
+        "white": "#FFFFFF",
+        "slate_border": "#E2E8F0",
+    }
+
+
+def get_section_tab_style(is_dark: bool) -> str:
+    """Unified tab-bar stylesheet shared by WorkspaceTabs, Orbea, and Earnings."""
+    accent = get_accent_colors(is_dark)["base"]
+    accent_soft = rgba_from_hex(accent, 0.16 if is_dark else 0.08)
+    text = get_text_color(is_dark, "primary")
+    secondary = get_text_color(is_dark, "secondary")
+    disabled = get_text_color(is_dark, "disabled")
+    border = get_subtle_border(is_dark)
+    hover = get_subtle_item_hover_bg(is_dark)
+    return f"""
+        QTabWidget::pane {{ border: none; background: transparent; }}
+        QTabBar {{ background: transparent; border-bottom: 1px solid {border}; }}
+        QTabBar::tab {{
+            background: transparent;
+            color: {secondary};
+            border: none;
+            border-bottom: 3px solid transparent;
+            padding: 10px 18px;
+            font-weight: 600;
+        }}
+        QTabBar::tab:hover {{
+            background: {hover};
+            color: {text};
+        }}
+        QTabBar::tab:selected {{
+            background: {accent_soft};
+            color: {accent};
+            border-bottom: 3px solid {accent};
+        }}
+        QTabBar::tab:disabled {{
+            color: {disabled};
+        }}
+    """
+
+

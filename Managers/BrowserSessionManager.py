@@ -174,6 +174,9 @@ class BrowserSessionManager:
 
         # Find an available session
         with self.session_lock:
+            if not self._initialized:
+                self.semaphore.release()
+                return None
             for session in self.sessions:
                 if not session.is_busy and session.driver is not None:
                     session.is_busy = True
@@ -181,9 +184,8 @@ class BrowserSessionManager:
                     self._log(f"Acquired session {session.session_id}", session_id=session.session_id)
                     return session
 
-        # This should never happen if semaphore is working correctly
-        self.semaphore.release()
-        self._log("No available session found despite semaphore acquisition")
+        # Dead slot left without a live driver; do not re-release a ghost permit.
+        self._log("No available live session found despite semaphore acquisition")
         return None
 
     def release_session(self, session: BrowserSession):
@@ -200,8 +202,13 @@ class BrowserSessionManager:
             if not any(item is session for item in self.sessions) or not session.is_busy:
                 return
             session.is_busy = False
-            self.semaphore.release()
-            self._log(f"Released session {session.session_id}", session_id=session.session_id)
+            if session.driver is not None:
+                self.semaphore.release()
+                self._log(f"Released session {session.session_id}", session_id=session.session_id)
+            else:
+                # Remove dead session slot without releasing a ghost permit.
+                self.sessions = [item for item in self.sessions if item is not session]
+                self._log(f"Dropped dead session {session.session_id} on release", session_id=session.session_id)
 
     def get_session_stats(self) -> Dict:
         """
@@ -232,34 +239,46 @@ class BrowserSessionManager:
         """
         try:
             self._log(f"Resetting session {session.session_id}", session_id=session.session_id)
-            if session.driver and "/dashboard/products/" in str(getattr(session.driver, "current_url", "") or ""):
+            with self.session_lock:
+                old_driver = session.driver
+            if old_driver and "/dashboard/products/" in str(getattr(old_driver, "current_url", "") or ""):
                 from Managers.PimboProductEditor import PimboProductEditor
-                if PimboProductEditor(session.driver).is_dirty():
+                if PimboProductEditor(old_driver).is_dirty():
                     self._log("Cannot reset a session with unsaved product changes", session_id=session.session_id)
                     return False
 
-            # Close old driver
-            if session.driver:
+            # Close old driver outside the lock (may take a few seconds)
+            if old_driver:
                 try:
-                    session.driver.quit()
+                    old_driver.quit()
                 except Exception:
                     pass
 
-            # Create new driver
+            # Create new driver outside the lock
             new_driver = self._create_driver(session.session_id)
             if new_driver is None:
-                session.driver = None
+                with self.session_lock:
+                    session.driver = None
                 return False
             if self._session_initializer and not self._session_initializer(new_driver):
                 try:
                     new_driver.quit()
                 except Exception:
                     pass
-                session.driver = None
+                with self.session_lock:
+                    session.driver = None
                 return False
 
-            session.driver = new_driver
-            session.error_count = 0
+            with self.session_lock:
+                if not self._initialized:
+                    try:
+                        new_driver.quit()
+                    except Exception:
+                        pass
+                    session.driver = None
+                    return False
+                session.driver = new_driver
+                session.error_count = 0
             self._log(f"Session {session.session_id} reset successfully", session_id=session.session_id)
             return True
 
@@ -272,18 +291,23 @@ class BrowserSessionManager:
         self._log("Shutting down all browser sessions", total=len(self.sessions))
 
         with self.session_lock:
-            for session in self.sessions:
-                try:
-                    if session.driver:
-                        session.driver.quit()
-                        self._log(f"Closed session {session.session_id}", session_id=session.session_id)
-                except Exception as e:
-                    self._log(f"Error closing session {session.session_id}: {str(e)}",
-                             session_id=session.session_id, error=str(e))
-
+            sessions_to_close = list(self.sessions)
             self.sessions.clear()
             self._initialized = False
+            # Wake any threads waiting on the existing semaphore before replacing it
+            old_semaphore = self.semaphore
+            for _ in range(self.pool_size):
+                old_semaphore.release()
             self.semaphore = Semaphore(self.pool_size)
+
+        for session in sessions_to_close:
+            try:
+                if session.driver:
+                    session.driver.quit()
+                    self._log(f"Closed session {session.session_id}", session_id=session.session_id)
+            except Exception as e:
+                self._log(f"Error closing session {session.session_id}: {str(e)}",
+                         session_id=session.session_id, error=str(e))
 
         self._log("All browser sessions shut down")
 

@@ -46,7 +46,7 @@ class UnsavedChangesDialog(QDialog):
             tr_func: Translation function
         """
         super().__init__(parent)
-        self.tr = tr_func if tr_func else lambda key, **kwargs: key
+        self._t = tr_func if tr_func else lambda key, **kwargs: key
         self.result_value = self.CANCEL
 
         self.setObjectName("unsavedChangesDialog")
@@ -86,19 +86,19 @@ class UnsavedChangesDialog(QDialog):
         button_layout.addStretch()
 
         # Cancel button
-        self.cancel_button = PushButton(self.tr("confirm.unsaved.cancel"))
+        self.cancel_button = PushButton(self._t("confirm.unsaved.cancel"))
         self.cancel_button.setObjectName("unsavedCancelButton")
         self.cancel_button.clicked.connect(lambda: self._set_result(self.CANCEL))
         button_layout.addWidget(self.cancel_button)
 
         # Discard button
-        self.discard_button = PushButton(self.tr("confirm.unsaved.discard"))
+        self.discard_button = PushButton(self._t("confirm.unsaved.discard"))
         self.discard_button.setObjectName("unsavedDiscardButton")
         self.discard_button.clicked.connect(lambda: self._set_result(self.DISCARD))
         button_layout.addWidget(self.discard_button)
 
         # Save button (primary)
-        self.save_button = PrimaryPushButton(self.tr("confirm.unsaved.save"))
+        self.save_button = PrimaryPushButton(self._t("confirm.unsaved.save"))
         self.save_button.setObjectName("unsavedSaveButton")
         self.save_button.clicked.connect(lambda: self._set_result(self.SAVE))
         button_layout.addWidget(self.save_button)

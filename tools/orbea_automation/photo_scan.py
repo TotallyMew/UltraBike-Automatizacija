@@ -9,7 +9,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from Managers.PimboProductEditor import PimboProductEditor
-from tools.kross_automation.service import KrossPimboClient
+from tools.pimbo_automation.pimbo_client import SupplierPimboClient
 from .catalogue import normalize_code
 from .checkpoint import CHECKPOINT_NAME, RunCheckpoint, atomic_write_json, create_run_directory, saved_run_config, utc_now
 from .models import CancellationToken, OrbeaRunConfig, OrbeaRunResult
@@ -198,7 +198,7 @@ class PimboPhotoScanResult:
 
 
 class PimboPhotoScanService:
-    def __init__(self, driver, *, client_factory=KrossPimboClient, editor_factory=PimboProductEditor):
+    def __init__(self, driver, *, client_factory=SupplierPimboClient, editor_factory=PimboProductEditor):
         self.driver = driver
         self.client_factory = client_factory
         self.editor_factory = editor_factory

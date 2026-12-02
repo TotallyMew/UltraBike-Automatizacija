@@ -8,6 +8,9 @@ from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QVBoxLayout
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, CheckBox, ComboBox, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton
 
+from GUI_Qt.styles.screen_theme import CARD_MARGINS
+from GUI_Qt.styles.theme_config import RADII
+from GUI_Qt.widgets import enable_table_copy
 from tools.factor_automation.product_photos import FactorPhotoService, parse_products, group_rows, match_choice
 from tools.factor_automation.service import FactorCollectionService, FactorUploadService
 
@@ -17,19 +20,20 @@ class FactorPhotoPanel(CardWidget):
 
     def __init__(self, main, start_job, job_factory, *, service_factory=FactorPhotoService):
         super().__init__()
-        self.main, self.tr = main, main.i18n.tr
+        self.setBorderRadius(RADII["md"])
+        self.main, self._t = main, main.i18n.tr
         self.start_job, self.job_factory = start_job, job_factory
         self.service_factory, self.service = service_factory, service_factory()
         self.rows, self.inspection, self._labels, self._hints = [], {}, [], []
         self._loaded_text, self._saved, self._paths = "", {}, {}
         self._icons = {}
         box = QVBoxLayout(self)
-        box.setContentsMargins(18, 18, 18, 18)
+        box.setContentsMargins(*CARD_MARGINS)
         box.setSpacing(10)
 
         def text(widget, key):
             self._labels.append((widget, key))
-            widget.setText(self.tr(key))
+            widget.setText(self._t(key))
             return widget
 
         def button(key, callback, layout, primary=False):
@@ -57,6 +61,7 @@ class FactorPhotoPanel(CardWidget):
         for column, width in ((0, 210), (2, 210), (3, 150)):
             self.groups.setColumnWidth(column, width)
         self.groups.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        enable_table_copy(self.groups)
         box.addWidget(self.groups)
         self.inspect = button("factor.photos.inspect", self._inspect, box, True)
         self.table = QTableWidget(0, 6)
@@ -68,6 +73,7 @@ class FactorPhotoPanel(CardWidget):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self.table.cellDoubleClicked.connect(self._preview)
+        enable_table_copy(self.table)
         box.addWidget(self.table)
         buttons = QHBoxLayout()
         button("common.select_all", lambda: self._select(True), buttons)
@@ -91,17 +97,21 @@ class FactorPhotoPanel(CardWidget):
 
     def retranslate_ui(self):
         for widget, key in self._labels:
-            widget.setText(self.tr(key))
-        self.groups.setHorizontalHeaderLabels([self.tr("factor.photos." + key) for key in ("build", "url", "wheelset", "status")])
-        self.table.setHorizontalHeaderLabels([self.tr(key) for key in ("factor.column.use", "factor.column.sku", "factor.column.colour",
+            widget.setText(self._t(key))
+        self.groups.setHorizontalHeaderLabels([self._t("factor.photos." + key) for key in ("build", "url", "wheelset", "status")])
+        self.table.setHorizontalHeaderLabels([self._t(key) for key in ("factor.column.use", "factor.column.sku", "factor.column.colour",
             "factor.photos.source_colour", "factor.photos.photo", "factor.photos.status")])
-        for hint in self._hints:
-            if self.width() > 200:
-                hint.setFixedHeight(max(hint.fontMetrics().height(), hint.heightForWidth(self.width() - 36)))
+        self._resize_hints()
+
+    def _resize_hints(self):
+        if self.width() > 200:
+            width = self.width() - (CARD_MARGINS[0] + CARD_MARGINS[2])
+            for hint in self._hints:
+                hint.setFixedHeight(max(hint.fontMetrics().height(), hint.heightForWidth(width)))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.retranslate_ui()
+        self._resize_hints()
 
     def _restore(self):
         from Utilities.AppPaths import get_data_dir
@@ -129,7 +139,7 @@ class FactorPhotoPanel(CardWidget):
             settings.set("factor_photo_inputs", json.dumps(self._saved, ensure_ascii=False))
 
     def _load_text(self):
-        path, _ = QFileDialog.getOpenFileName(self, self.tr("factor.photos.load_text"), "", "Text (*.txt *.tsv)")
+        path, _ = QFileDialog.getOpenFileName(self, self._t("factor.photos.load_text"), "", "Text (*.txt *.tsv)")
         if path:
             try:
                 self.products.setPlainText(Path(path).read_text("utf-8-sig"))
@@ -155,7 +165,7 @@ class FactorPhotoPanel(CardWidget):
                 url = next(iter(urls)) if len(urls) == 1 else ""
                 self.groups.setItem(i, 1, QTableWidgetItem(url or self._saved.get("urls", {}).get(key, "")))
                 self.groups.setCellWidget(i, 2, ComboBox())
-                self.groups.setItem(i, 3, QTableWidgetItem(self.tr("factor.photos.unchecked")))
+                self.groups.setItem(i, 3, QTableWidgetItem(self._t("factor.photos.unchecked")))
                 self.groups.setRowHeight(i, 68)
             self.table.setRowCount(len(rows))
             for i, row in enumerate(rows):
@@ -168,15 +178,15 @@ class FactorPhotoPanel(CardWidget):
                 self.table.setItem(i, 2, QTableWidgetItem(row.parsed.colour))
                 self.table.setCellWidget(i, 3, ComboBox())
                 self.table.setItem(i, 4, QTableWidgetItem())
-                self.table.setItem(i, 5, QTableWidgetItem(self.tr("factor.photos.unchecked")))
+                self.table.setItem(i, 5, QTableWidgetItem(self._t("factor.photos.unchecked")))
                 self.table.setRowHeight(i, 70)
-            self.status.setText(self.tr("factor.photos.count").format(products=len(rows), builds=len(group_rows(rows))))
+            self.status.setText(self._t("factor.photos.count").format(products=len(rows), builds=len(group_rows(rows))))
         except Exception as error:
             self.failed.emit(str(error))
 
     def _linked(self):
         if not self.rows or self.products.toPlainText() != self._loaded_text:
-            raise ValueError(self.tr("factor.photos.read_first"))
+            raise ValueError(self._t("factor.photos.read_first"))
         urls = {key: self.groups.item(i, 1).text().strip() for i, key in enumerate(group_rows(self.rows))}
         return [replace(row, url=urls[row.group_key]) for row in self.rows]
 
@@ -194,7 +204,7 @@ class FactorPhotoPanel(CardWidget):
 
     def _choices(self, values, selected):
         combo = ComboBox()
-        combo.addItem(self.tr("factor.photos.choose"), userData="")
+        combo.addItem(self._t("factor.photos.choose"), userData="")
         for value in values:
             combo.addItem(value, userData=value)
         index = combo.findData(selected)
@@ -215,10 +225,10 @@ class FactorPhotoPanel(CardWidget):
                 selected = wheels[0]
             combo = self._choices(wheels, selected)
             if not wheels:
-                combo.setItemText(0, self.tr("factor.photos.no_wheels"))
+                combo.setItemText(0, self._t("factor.photos.no_wheels"))
                 combo.setEnabled(False)
             self.groups.setCellWidget(i, 2, combo)
-            self.groups.item(i, 3).setText(info.get("error") or info.get("title", self.tr("factor.photos.unchecked")))
+            self.groups.item(i, 3).setText(info.get("error") or info.get("title", self._t("factor.photos.unchecked")))
             self.groups.item(i, 3).setToolTip(self.groups.item(i, 3).text())
         for i, row in enumerate(self.rows):
             info = inspection.get(row.group_key, {})
@@ -226,7 +236,7 @@ class FactorPhotoPanel(CardWidget):
             selected = self._saved.get("colours", {}).get(row.sku) or match_choice(row.parsed.colour, colours)
             self.table.setCellWidget(i, 3, self._choices(colours, selected))
             self.table.item(i, 0).setCheckState(Qt.CheckState.Checked if selected in colours and not info.get("error") else Qt.CheckState.Unchecked)
-            message = info.get("error") or (self.tr("factor.photos.matched") if selected in colours else self.tr("factor.photos.missing"))
+            message = info.get("error") or (self._t("factor.photos.matched") if selected in colours else self._t("factor.photos.missing"))
             self._message(i, message)
         self._refresh_previews()
         for i in range(self.groups.rowCount()):
@@ -243,23 +253,23 @@ class FactorPhotoPanel(CardWidget):
                 continue
             info = self.inspection.get(row.group_key, {})
             if info.get("error") or info.get("url") != row.url:
-                raise ValueError(self.tr("factor.photos.check_first"))
+                raise ValueError(self._t("factor.photos.check_first"))
             colour = self.table.cellWidget(i, 3).currentData()
             wheel = self.groups.cellWidget(group_indices[row.group_key], 2).currentData()
             if colour not in info.get("colours", []) or (info.get("wheelsets") and wheel not in info["wheelsets"]):
-                raise ValueError(self.tr("factor.photos.choices_required") + ": " + row.sku)
+                raise ValueError(self._t("factor.photos.choices_required") + ": " + row.sku)
             chosen.append(replace(row, website_colour=colour, website_wheels=wheel or ""))
         if not chosen:
-            raise ValueError(self.tr("factor.photos.select_required"))
+            raise ValueError(self._t("factor.photos.select_required"))
         return chosen
 
     def _root(self):
         if not self.output.text().strip():
-            raise ValueError(self.tr("factor.output"))
+            raise ValueError(self._t("factor.output"))
         return Path(self.output.text()).expanduser().resolve()
 
     def _browse(self):
-        path = QFileDialog.getExistingDirectory(self, self.tr("factor.output"), self.output.text())
+        path = QFileDialog.getExistingDirectory(self, self._t("factor.output"), self.output.text())
         if path:
             self.output.setText(path)
 
@@ -279,7 +289,7 @@ class FactorPhotoPanel(CardWidget):
             sku = record["row"]["sku"]
             i = next(i for i, row in enumerate(self.rows) if row.sku == sku)
             info = record["stages"].get("photos", {})
-            self._message(i, info.get("error") or self.tr("factor.photos.downloaded"))
+            self._message(i, info.get("error") or self._t("factor.photos.downloaded"))
         self._refresh_previews()
 
     def _refresh_previews(self, *_args):
@@ -304,10 +314,10 @@ class FactorPhotoPanel(CardWidget):
                         item.setText(str(len(paths)))
                         item.setToolTip(str(paths[0]))
                 message = self.table.item(i, 5).text()
-                if not paths and message in {self.tr("factor.photos.downloaded"), self.tr("factor.photos.saved")}:
-                    self._message(i, self.tr("factor.photos.download_first"))
-                elif paths and message == self.tr("factor.photos.download_first"):
-                    self._message(i, self.tr("factor.photos.downloaded"))
+                if not paths and message in {self._t("factor.photos.downloaded"), self._t("factor.photos.saved")}:
+                    self._message(i, self._t("factor.photos.download_first"))
+                elif paths and message == self._t("factor.photos.download_first"):
+                    self._message(i, self._t("factor.photos.downloaded"))
         except (ValueError, OSError):
             pass
 
@@ -335,7 +345,7 @@ class FactorPhotoPanel(CardWidget):
 
     def _uploaded(self, result):
         i = next(i for i, row in enumerate(self.rows) if row.sku == result["sku"])
-        self._message(i, result["error"] or self.tr("factor.photos.saved"))
+        self._message(i, result["error"] or self._t("factor.photos.saved"))
 
     def _message(self, i, message):
         self.table.item(i, 5).setText(message)
@@ -343,9 +353,9 @@ class FactorPhotoPanel(CardWidget):
 
     def _upload_finished(self, state):
         results = [state["results"][key] for key in state["selected"] if key in state["results"]]
-        self.status.setText(self.tr("factor.shared.summary").format(total=len(state["selected"]),
+        self.status.setText(self._t("factor.shared.summary").format(total=len(state["selected"]),
             saved=sum(item["status"] == "saved" for item in results), failed=sum(item["status"] == "failed" for item in results), skipped=0)
-            + (" · " + self.tr("factor.shared.stopped") if state["cancelled"] else ""))
+            + (" · " + self._t("factor.shared.stopped") if state["cancelled"] else ""))
         if state["error"]:
             self.failed.emit(state["error"])
 
@@ -355,7 +365,7 @@ class FactorPhotoPanel(CardWidget):
             i = self.table.currentRow()
             paths = self._paths.get(self.rows[i].sku) if i >= 0 else None
             if not paths:
-                raise ValueError(self.tr("factor.photos.download_first"))
+                raise ValueError(self._t("factor.photos.download_first"))
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(paths[0].parent)))
         except Exception as error:
             self.failed.emit(str(error))

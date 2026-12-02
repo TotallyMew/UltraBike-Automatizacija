@@ -1,69 +1,16 @@
 from __future__ import annotations
 
-import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-
-@dataclass(frozen=True)
-class FilterOption:
-    """One live Pimbo select option, retaining its opaque backend value."""
-
-    value: str
-    label: str
-    group: str = ""
-
-
-@dataclass(frozen=True)
-class PimboFilterOptions:
-    statuses: tuple[FilterOption, ...] = ()
-    families: tuple[FilterOption, ...] = ()
-    categories: tuple[FilterOption, ...] = ()
-    sources: tuple[FilterOption, ...] = ()
-    stock: tuple[FilterOption, ...] = ()
-    completeness_locales: tuple[FilterOption, ...] = ()
-    completeness_buckets: tuple[FilterOption, ...] = ()
-    sort: tuple[FilterOption, ...] = ()
-
-
-@dataclass(frozen=True)
-class PimboFilterSpec:
-    """Shared PIMBO product-list filters used by supplier automations.
-
-    The supplier search term is supplied by each browser client and Brand is
-    reset to ``All brands``. Select values are the opaque values discovered
-    from PIMBO, not labels.
-    """
-
-    statuses: tuple[str, ...] = ("Draft",)
-    family_id: str = ""
-    category_id: str = ""
-    source_id: str = ""
-    stock: str = "In stock"
-    completeness_locale: str = "Overall"
-    completeness_buckets: tuple[str, ...] = ()
-    sort: str = "Recent"
-
-    def __post_init__(self) -> None:
-        statuses = tuple(
-            dict.fromkeys(str(item).strip() for item in self.statuses if str(item).strip())
-        )
-        buckets = tuple(
-            dict.fromkeys(
-                str(item).strip()
-                for item in self.completeness_buckets
-                if str(item).strip()
-            )
-        )
-        object.__setattr__(self, "statuses", statuses)
-        object.__setattr__(self, "completeness_buckets", buckets)
-
-    def as_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["statuses"] = list(self.statuses)
-        data["completeness_buckets"] = list(self.completeness_buckets)
-        return data
+from tools.pimbo_automation.pimbo_client import (
+    CancellationToken,
+    FilterOption,
+    PimboFilterOptions,
+    PimboFilterSpec,
+    RunCancelled,
+)
 
 
 @dataclass(frozen=True)
@@ -92,11 +39,16 @@ class OrbeaRunConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "product_code_prefix", str(self.product_code_prefix or "").strip().upper()
+            self,
+            "product_code_prefix",
+            str(self.product_code_prefix or "").strip().upper(),
         )
         object.__setattr__(
-            self, "catalogue_path",
-            Path(self.catalogue_path).expanduser().resolve() if self.catalogue_path else None,
+            self,
+            "catalogue_path",
+            Path(self.catalogue_path).expanduser().resolve()
+            if self.catalogue_path
+            else None,
         )
         object.__setattr__(
             self, "output_root", Path(self.output_root).expanduser().resolve()
@@ -104,7 +56,9 @@ class OrbeaRunConfig:
         if self.resume_run_dir is not None:
             run_dir = Path(self.resume_run_dir).expanduser().resolve()
             if run_dir.parent != self.output_root:
-                raise ValueError("The saved run must belong to the selected output folder")
+                raise ValueError(
+                    "The saved run must belong to the selected output folder"
+                )
             object.__setattr__(self, "resume_run_dir", run_dir)
         if self.max_products is not None and self.max_products < 1:
             raise ValueError("max_products must be positive when supplied")
@@ -118,7 +72,10 @@ class OrbeaRunConfig:
                 raise ValueError(f"{name} must be positive")
         if self.image_retry_limit < 0:
             raise ValueError("image_retry_limit cannot be negative")
-        if type(self.download_browser_count) is not int or not 1 <= self.download_browser_count <= 4:
+        if (
+            type(self.download_browser_count) is not int
+            or not 1 <= self.download_browser_count <= 4
+        ):
             raise ValueError("download_browser_count must be between 1 and 4")
 
     def compatibility_dict(self, catalogue_sha256: str) -> dict[str, Any]:
@@ -166,35 +123,27 @@ class OrbeaRunResult:
 class OrbeaRunFailure(RuntimeError):
     """A failed run with any saved report and checkpoint still available."""
 
-    def __init__(self, message: str, partial_result: OrbeaRunResult, *, reason: str = ""):
+    def __init__(
+        self, message: str, partial_result: OrbeaRunResult, *, reason: str = ""
+    ):
         super().__init__(message)
         self.partial_result = partial_result
         self.reason = reason
 
 
-class CancellationToken:
-    """Small adapter accepted by both Qt workers and command-line callers."""
-
-    def __init__(self, event: threading.Event | None = None) -> None:
-        self._event = event or threading.Event()
-
-    def cancel(self) -> None:
-        self._event.set()
-
-    def is_cancelled(self) -> bool:
-        return self._event.is_set()
-
-    def is_set(self) -> bool:
-        return self._event.is_set()
-
-    @property
-    def event(self) -> threading.Event:
-        return self._event
-
-
-class RunCancelled(RuntimeError):
-    """Internal control-flow exception used to produce a partial report."""
-
-
 class OrbeaDownloadSessionError(RuntimeError):
     """An owned downloader browser could not start or remain usable."""
+
+
+__all__ = [
+    "CancellationToken",
+    "FilterOption",
+    "OrbeaDownloadSessionError",
+    "OrbeaRunConfig",
+    "OrbeaRunFailure",
+    "OrbeaRunResult",
+    "PimboFilterOptions",
+    "PimboFilterSpec",
+    "RunCancelled",
+    "RunProgress",
+]

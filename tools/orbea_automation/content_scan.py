@@ -5,8 +5,9 @@ import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from Managers.PimboProductEditor import PimboProductEditor, PIMBO_PRODUCTS_URL
-from tools.kross_automation.service import KrossPimboClient
+from Managers.PimboProductEditor import PimboProductEditor
+from tools.pimbo_automation.constants import PIMBO_PRODUCTS_URL
+from tools.pimbo_automation.pimbo_client import SupplierPimboClient
 from .checkpoint import CHECKPOINT_NAME, RunCheckpoint, atomic_write_json, utc_now
 from .models import CancellationToken
 from .report import write_report
@@ -43,7 +44,7 @@ def matches_content_status(state, status):
 
 
 class PimboContentScanService:
-    def __init__(self, driver, *, client_factory=KrossPimboClient, editor_factory=PimboProductEditor):
+    def __init__(self, driver, *, client_factory=SupplierPimboClient, editor_factory=PimboProductEditor):
         self.driver, self.client_factory, self.editor_factory = driver, client_factory, editor_factory
         self._cancellation = CancellationToken()
 

@@ -213,6 +213,7 @@ class BackupManager:
         rollback = current.with_name(
             f"{current.stem}.restore-backup-{datetime.now():%Y%m%d_%H%M%S}{current.suffix}"
         )
+        replaced = False
         try:
             with os.fdopen(handle, "wb") as stream:
                 stream.write(database_bytes)
@@ -221,18 +222,38 @@ class BackupManager:
             candidate = Path(candidate_name)
             self._validate_database(candidate, info)
             with self.database.write_lock:
-                if self.database.conn is not None:
-                    self.database.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    self.database.close()
-                if current.exists():
-                    shutil.copy2(current, rollback)
-                os.replace(candidate, current)
+                try:
+                    if self.database.conn is not None:
+                        self.database.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        self.database.close()
+                    if current.exists():
+                        shutil.copy2(current, rollback)
+                    for suffix in ("-wal", "-shm"):
+                        Path(f"{current}{suffix}").unlink(missing_ok=True)
+                    os.replace(candidate, current)
+                    replaced = True
+                    for suffix in ("-wal", "-shm"):
+                        Path(f"{current}{suffix}").unlink(missing_ok=True)
+                finally:
+                    if self.database.conn is None:
+                        self.database._connect()
         except Exception:
             try:
                 Path(candidate_name).unlink(missing_ok=True)
             except OSError:
                 pass
-            if self.database.conn is None:
+            if replaced and rollback.exists():
+                with self.database.write_lock:
+                    try:
+                        if self.database.conn is not None:
+                            self.database.close()
+                        for suffix in ("-wal", "-shm"):
+                            Path(f"{current}{suffix}").unlink(missing_ok=True)
+                        shutil.copy2(rollback, current)
+                    finally:
+                        if self.database.conn is None:
+                            self.database._connect()
+            elif self.database.conn is None:
                 self.database._connect()
             raise
         return info

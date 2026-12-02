@@ -106,6 +106,12 @@ from GUI_Qt.orbea.tabs import OrbeaDisclosure, OrbeaSectionPage, OrbeaSectionTab
 from GUI_Qt.orbea.flow_layout import FlowLayout
 from GUI_Qt.orbea.upload import OrbeaUploadPanel
 from GUI_Qt.orbea.model_copy import OrbeaModelCopyPanel
+from GUI_Qt.orbea.retranslate import retranslate_orbea_screen
+from GUI_Qt.orbea.theming import (
+    apply_orbea_theme,
+    style_orbea_filter_buttons,
+    update_orbea_table_theme,
+)
 
 class OrbeaScreen(ResponsiveWidget):
     """End-to-end Orbea automation UI backed by the authenticated Pimbo driver."""
@@ -126,7 +132,7 @@ class OrbeaScreen(ResponsiveWidget):
         super().__init__(main_window)
         self.main = main_window
         self.settings = settings_manager or getattr(main_window, "settings", None)
-        self.tr = main_window.i18n.tr
+        self._tr = main_window.i18n.tr
         self.workflow_controller = OrbeaWorkflowController(
             self,
             service_factory=service_factory,
@@ -180,15 +186,10 @@ class OrbeaScreen(ResponsiveWidget):
         QTimer.singleShot(0, self._auto_refresh_filters)
 
     def _on_theme_changed(self):
-        apply_screen_theme(
-            self, "OrbeaScreen", scroll=self._scroll, content=self._container
-        )
-        self._subtitle.setStyleSheet(
-            f"color: {get_text_color(isDarkTheme(), 'secondary')}; "
-            "background: transparent; border: none;"
-        )
-        self._update_table_theme()
-        enforce_transparent_labels(self)
+        apply_orbea_theme(self)
+
+    def _apply_theme(self):
+        apply_orbea_theme(self)
 
     # ------------------------------------------------------------------ UI
 
@@ -214,7 +215,7 @@ class OrbeaScreen(ResponsiveWidget):
         self._title = TitleLabel("")
         self._subtitle = CaptionLabel("")
         self._subtitle.setWordWrap(True)
-        self._subtitle.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self._subtitle.setProperty("tone", "secondary")
         title_col.addWidget(self._title)
         title_col.addWidget(self._subtitle)
         header.addLayout(title_col, 1)
@@ -303,6 +304,7 @@ class OrbeaScreen(ResponsiveWidget):
 
     def _card(self) -> tuple[CardWidget, QVBoxLayout]:
         card = CardWidget()
+        card.setBorderRadius(RADII["md"])
         layout = QVBoxLayout(card)
         layout.setContentsMargins(*CARD_MARGINS)
         layout.setSpacing(CARD_SPACING)
@@ -315,7 +317,7 @@ class OrbeaScreen(ResponsiveWidget):
         self._description_title = BodyLabel("")
         self._description_title.setStyleSheet("font-size: 15px; font-weight: 600;")
         self._description_subtitle = CaptionLabel("")
-        self._description_subtitle.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self._description_subtitle.setProperty("tone", "secondary")
         layout.addWidget(self._description_title)
         layout.addWidget(self._description_subtitle)
 
@@ -362,7 +364,7 @@ class OrbeaScreen(ResponsiveWidget):
         self._description_progress.setValue(0)
         layout.addWidget(self._description_progress)
         self._description_progress_label = CaptionLabel("")
-        self._description_progress_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self._description_progress_label.setProperty("tone", "secondary")
         layout.addWidget(self._description_progress_label)
 
         self._description_log = PlainTextEdit()
@@ -385,9 +387,7 @@ class OrbeaScreen(ResponsiveWidget):
         self._table_image_title.setStyleSheet("font-size: 15px; font-weight: 600;")
         self._table_image_subtitle = CaptionLabel("")
         self._table_image_subtitle.setWordWrap(True)
-        self._table_image_subtitle.setStyleSheet(
-            f"color: {get_text_color(isDarkTheme(), 'secondary')};"
-        )
+        self._table_image_subtitle.setProperty("tone", "secondary")
         layout.addWidget(self._table_image_title)
         layout.addWidget(self._table_image_subtitle)
 
@@ -402,9 +402,7 @@ class OrbeaScreen(ResponsiveWidget):
         layout.addWidget(self._table_image_url_edit)
         self._table_image_urls_hint = CaptionLabel("")
         self._table_image_urls_hint.setWordWrap(True)
-        self._table_image_urls_hint.setStyleSheet(
-            f"color: {get_text_color(isDarkTheme(), 'secondary')};"
-        )
+        self._table_image_urls_hint.setProperty("tone", "secondary")
         layout.addWidget(self._table_image_urls_hint)
 
         self._table_image_types_label = BodyLabel("")
@@ -474,9 +472,7 @@ class OrbeaScreen(ResponsiveWidget):
         layout.addWidget(self._table_image_progress)
         self._table_image_progress_label = CaptionLabel("")
         self._table_image_progress_label.setWordWrap(True)
-        self._table_image_progress_label.setStyleSheet(
-            f"color: {get_text_color(isDarkTheme(), 'secondary')};"
-        )
+        self._table_image_progress_label.setProperty("tone", "secondary")
         layout.addWidget(self._table_image_progress_label)
 
         self._table_image_log = PlainTextEdit()
@@ -508,7 +504,7 @@ class OrbeaScreen(ResponsiveWidget):
 
     def _build_results_table(self):
         self._results_label = CaptionLabel("")
-        self._results_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self._results_label.setProperty("tone", "secondary")
         toolbar = QGridLayout()
         toolbar.setHorizontalSpacing(ROW_SPACING)
         toolbar.setVerticalSpacing(ROW_SPACING)
@@ -2014,7 +2010,7 @@ class OrbeaScreen(ResponsiveWidget):
             self._table_image_log.appendPlainText(str(message))
 
     def _t(self, key: str, fallback: str, **kwargs) -> str:
-        value = self.tr(key, **kwargs)
+        value = self._tr(key, **kwargs)
         if value == key:
             try:
                 return fallback.format(**kwargs)
@@ -2029,367 +2025,10 @@ class OrbeaScreen(ResponsiveWidget):
         InfoBar.error(title, message, parent=self, position=InfoBarPosition.TOP, duration=6000)
 
     def _update_table_theme(self):
-        dark = isDarkTheme()
-        table = COMPONENT_COLORS["table"]
-        bg = table["row_bg_dark"] if dark else table["row_bg_light"]
-        alt = table["row_alt_bg_dark"] if dark else table["row_alt_bg_light"]
-        border = table["border_dark"] if dark else table["border_light"]
-        text = COLORS["text_primary_dark"] if dark else COLORS["text_primary_light"]
-        muted = COLORS["text_secondary_dark"] if dark else COLORS["text_secondary_light"]
-        header_bg = table["header_bg_dark" if dark else "header_bg_light"]
-        header_text = table["header_text_dark" if dark else "header_text_light"]
-        accent_colors = get_accent_colors(dark)
-        accent = accent_colors["base"]
-        accent_text = accent_colors["text"]
-        accent_hover = accent_colors["hover"]
-        accent_pressed = accent_colors["pressed"]
-        accent_soft = rgba_from_hex(accent, 0.16 if dark else 0.07)
-        outline = get_subtle_border(dark)
-        hover = get_subtle_item_hover_bg(dark)
-        disabled_bg = COLORS["disabled_surface_dark"] if dark else COLORS["disabled_surface_light"]
-        danger = COLORS["error_text_dark"] if dark else COLORS["error_text_light"]
-
-        self._section_tabs.setStyleSheet(f"""
-            QTabBar::tab {{
-                background: transparent;
-                color: {muted};
-                padding: {PADDINGS['tab']};
-                border: none;
-                border-bottom: 3px solid transparent;
-            }}
-            QTabBar::tab:hover {{
-                background: {hover};
-                color: {text};
-            }}
-            QTabBar::tab:selected {{
-                background: {accent_soft};
-                color: {accent};
-                border-bottom: 3px solid {accent};
-                font-weight: 600;
-            }}
-        """)
-        primary_style = f"""
-            PrimaryPushButton {{
-                background-color: {accent};
-                border: 1px solid {accent};
-                color: {accent_text};
-                font-weight: 600;
-                border-radius: {RADII['md']}px;
-                padding: 8px 14px;
-                min-height: 20px;
-            }}
-            PrimaryPushButton[hasIcon=true] {{ padding-left: 36px; }}
-            PrimaryPushButton:hover {{
-                background-color: {accent_hover};
-                border-color: {accent_hover};
-            }}
-            PrimaryPushButton:pressed {{
-                background-color: {accent_pressed};
-                border-color: {accent_pressed};
-            }}
-            PrimaryPushButton:disabled {{
-                background-color: {disabled_bg};
-                border-color: {border};
-                color: {muted};
-            }}
-        """
-        for button in (
-            self._start_btn,
-            self._description_start_btn,
-            self._photo_start_btn,
-            self._table_image_start_btn,
-        ):
-            button.setStyleSheet(primary_style)
-        self._progress_stop_btn.setStyleSheet(f"""
-            PushButton {{
-                background: transparent;
-                border: 1px solid {rgba_from_hex(danger, 0.65)};
-                color: {danger};
-                border-radius: {RADII['sm']}px;
-            }}
-            PushButton:hover {{ background: {rgba_from_hex(danger, 0.10)}; }}
-        """)
-        self._table.setStyleSheet(f"""
-            QTableWidget {{ background: {bg}; alternate-background-color: {alt}; color: {text}; border: 1px solid {border}; border-radius: {RADII['md']}px; gridline-color: transparent; }}
-            QTableWidget::viewport {{ background: {bg}; border-radius: {RADII['md']}px; }}
-            QTableWidget::item {{ padding: {PADDINGS['table_cell']}; border: none; border-bottom: 1px solid {border}; }}
-            QTableWidget::item:hover {{ background: {hover}; }}
-            QTableWidget::item:selected {{ background: {get_selection_bg(dark)}; color: {text}; }}
-            QHeaderView::section {{ background: {header_bg}; color: {header_text}; padding: {PADDINGS['table_header']}; border: none; font-weight: 600; font-size: {FONTS['size_body_sm']}; }}
-        """)
-        if hasattr(self, "_upload_panel"):
-            self._upload_panel.table.setStyleSheet(self._table.styleSheet() + """
-                QTableWidget { font-size: 14px; }
-                QTableWidget::item { padding: 10px 12px; }
-                QHeaderView::section { font-size: 14px; }
-            """)
-            self._upload_panel.start.setStyleSheet(primary_style)
-        if hasattr(self, "_model_copy_panel"):
-            self._model_copy_panel.apply_theme(primary_style=primary_style, table_style=self._table.styleSheet())
-        self._log.apply_theme()
-        self._style_filter_buttons()
+        update_orbea_table_theme(self)
 
     def _style_filter_buttons(self) -> None:
-        if not hasattr(self, "_status_buttons"):
-            return
-        dark = isDarkTheme()
-        accent = COLORS["lavender_grey"] if dark else COLORS["space_indigo"]
-        accent_text = COLORS["space_indigo"] if dark else COLORS["text_white"]
-        text = COLORS["text_primary_dark"] if dark else COLORS["text_primary_light"]
-        outline = get_subtle_border(dark)
-        hover = get_subtle_item_hover_bg(dark)
-        style = f"""
-            PillPushButton {{
-                background: transparent;
-                border: 1px solid {outline};
-                color: {text};
-                border-radius: 14px;
-                padding: 6px 12px;
-                min-height: 16px;
-            }}
-            PillPushButton:hover {{ background: {hover}; }}
-            PillPushButton:checked {{
-                background: {accent};
-                border-color: {accent};
-                color: {accent_text};
-                font-weight: 600;
-            }}
-        """
-        for collection in (
-            self._status_buttons,
-            self._stock_buttons,
-            self._bucket_buttons,
-        ):
-            for button in collection.values():
-                button.setStyleSheet(style)
+        style_orbea_filter_buttons(self)
 
     def retranslate_ui(self):
-        self.tr = self.main.i18n.tr
-        self._title.setText(self._t("orbea.title", "Orbea Automation"))
-        self._subtitle.setText(
-            self._t(
-                "orbea.subtitle",
-                "Read products from Pimbo, collect Orbea data, then upload the selected updates.",
-            )
-        )
-        self._section_tabs.setTabText(0, self._t("orbea.tab.automation", "Automation"))
-        self._section_tabs.setTabText(1, self._t("orbea.tab.tools", "Extra tools"))
-        self._section_tabs.setTabText(2, self._t("orbea.model_copy.title", "Model copying"))
-        self._model_copy_panel.retranslate_ui()
-        self._collection_details.set_title(self._t("orbea.collection_log.totals", "Run totals"))
-        self._log.retranslate_ui()
-        self._report_details.set_title(self._t("orbea.collection.report", "Collection report"))
-        self._image_tool.set_title(self._t("orbea.tool.images", "Download images from a link"))
-        self._description_tool.set_title(self._t("orbea.tool.descriptions", "Extract descriptions from a link"))
-        self._excel_tool.set_title(self._t("orbea.tool.excel", "Sort an existing Excel report"))
-        self._tools_hint.setText(self._t("orbea.tools.hint", "Optional shortcuts for individual links and existing reports. The main automation already collects images, descriptions and specs."))
-        self._upload_panel.retranslate_ui()
-        self._download_browsers.retranslate_ui()
-        self._paths_title.setText(self._t("orbea.paths", "1. Get products from Pimbo"))
-        self._catalogue_label.setText(self._t("orbea.catalogue", "Excel catalogue (optional)"))
-        self._catalogue_edit.setPlaceholderText(self._t("orbea.catalogue.optional", "Optional — search the website if omitted"))
-        self._output_label.setText(self._t("orbea.output", "Output folder"))
-        self._downloads_label.setText(
-            self._t("orbea.downloads", "Orbea data to download")
-        )
-        self._table_images_check.setText(
-            self._t(
-                "orbea.downloads.tables", "Geometry + CM size tables"
-            )
-        )
-        self._product_photos_check.setText(
-            self._t(
-                "orbea.downloads.photos", "Product photos (all colours)"
-            )
-        )
-        self._description_check.setText(self._t("orbea.downloads.description", "Source description"))
-        self._specifications_check.setText(self._t("orbea.downloads.specifications", "Source specifications"))
-        self._downloads_hint.setText(
-            self._t(
-                "orbea.downloads.hint",
-                "Scan Pimbo to find supplier links and collect the chosen data. Use Download selected for products already loaded below.",
-            )
-        )
-        self._search_label.setText(self._t("orbea.search", "Fixed Pimbo search"))
-        self._catalogue_btn.setText(self._t("orbea.browse", "Browse"))
-        self._output_btn.setText(self._t("orbea.browse", "Browse"))
-        self._filters_title.setText(self._t("orbea.filters", "Choose Pimbo products"))
-        self._refresh_btn.setText(self._t("orbea.filters.refresh", "Refresh filters"))
-        self._status_label.setText(self._t("orbea.filters.status", "Status (select any)"))
-        self._family_label.setText(self._t("orbea.filters.family", "Family"))
-        self._category_label.setText(self._t("orbea.filters.category", "Category"))
-        self._source_label.setText(self._t("orbea.filters.source", "Source"))
-        self._locale_label.setText(self._t("orbea.filters.locale", "Completeness locale"))
-        self._sort_label.setText(self._t("orbea.filters.sort", "Sort"))
-        prefix_label = self._t("orbea.filters.code_prefix", "Product code starts with")
-        prefix_hint = self._t(
-            "orbea.filters.code_prefix.hint",
-            "Uses the product code shown in the Pimbo list, ignoring letter case. Leave empty for all codes.",
-        )
-        self._code_prefix_label.setText(prefix_label)
-        self._code_prefix_edit.setAccessibleName(prefix_label)
-        self._code_prefix_edit.setAccessibleDescription(prefix_hint)
-        self._code_prefix_edit.setToolTip(prefix_hint)
-        self._code_prefix_edit.setPlaceholderText(
-            self._t("orbea.filters.code_prefix.placeholder", "e.g. U or U107")
-        )
-        self._stock_label.setText(self._t("orbea.filters.stock", "Stock"))
-        self._bucket_label.setText(self._t("orbea.filters.completeness", "Completeness"))
-        self._actions_title.setText(
-            self._t("orbea.actions", "Automatic product collection")
-        )
-        self._start_btn.setText(self._t("orbea.start", "Scan Pimbo"))
-        self._progress_stop_btn.setText(self._t("orbea.stop", "Stop"))
-        self._resume_btn.setText(self._t("orbea.resume", "Resume interrupted run"))
-        self._download_btn.setText(self._t("orbea.download_selected", "Download selected"))
-        translate_choices(self._download_mode, (
-            ("missing", "orbea.download.mode.missing", "Missing or failed data"),
-            ("refresh", "orbea.download.mode.refresh", "Refresh selected data"),
-            ("pimbo_photos", "orbea.download.mode.pimbo_photos", "Photos missing in Pimbo"),
-        ), self._t)
-        self._filters_disclosure.set_title(self._t("orbea.filters", "Choose Pimbo products"))
-        self._excel_sort_btn.setText(
-            self._t("orbea.excel_sort", "Sort existing Excel")
-        )
-        self._excel_sort_btn.setToolTip(
-            self._t(
-                "orbea.excel_sort.tooltip",
-                "Create a clean five-column copy sorted by Catalogue Model.",
-            )
-        )
-        self._open_excel_btn.setText(self._t("orbea.open_excel", "Open Excel"))
-        self._open_folder_btn.setText(self._t("orbea.open_folder", "Open folder"))
-        self._table_image_title.setText(
-            self._t("orbea.tables.title", "Orbea image downloader")
-        )
-        self._table_image_subtitle.setText(
-            self._t(
-                "orbea.tables.subtitle",
-                "Choose geometry tables, the CM size guide, product photos, or any combination. Pimbo is not scanned.",
-            )
-        )
-        self._table_image_url_label.setText(
-            self._t("orbea.tables.url", "Orbea product URLs")
-        )
-        self._table_image_url_edit.setPlaceholderText(
-            self._t(
-                "orbea.tables.url.placeholder",
-                "One product URL per line\nhttps://www.orbea.com/en-be/onna-20",
-            )
-        )
-        self._table_image_types_label.setText(
-            self._t("orbea.tables.types", "What to download")
-        )
-        self._table_geometry_check.setText(
-            self._t(
-                "orbea.tables.type.geometry",
-                "Geometry — every frame size",
-            )
-        )
-        self._table_size_guide_check.setText(
-            self._t("orbea.tables.type.size_guide", "CM size guide")
-        )
-        self._table_product_photos_check.setText(
-            self._t(
-                "orbea.tables.type.product_photos",
-                "Product photos — every colour and view",
-            )
-        )
-        self._table_image_output_label.setText(
-            self._t("orbea.tables.output", "Image output folder")
-        )
-        self._table_image_output_btn.setText(self._t("orbea.browse", "Browse"))
-        table_running = bool(
-            self._table_image_worker is not None or self._photo_worker is not None
-        )
-        self._table_image_start_btn.setText(
-            self._t("orbea.tables.stop", "Stop")
-            if table_running
-            else self._t("orbea.tables.download", "Download selected")
-        )
-        self._table_image_open_btn.setText(
-            self._t("orbea.tables.open_folder", "Open download folder")
-        )
-        if not self._table_image_status_label.text():
-            self._table_image_status_label.setText(
-                self._t("orbea.tables.ready", "Orbea downloader ready")
-            )
-        if not self._table_image_progress_label.text():
-            self._table_image_progress_label.setText(
-                self._t(
-                    "orbea.tables.ready.detail",
-                    "Paste Orbea product pages, choose image types, then download.",
-                )
-            )
-        self._on_table_image_urls_changed()
-        self._description_title.setText(
-            self._t("orbea.description.title", "Description extractor")
-        )
-        self._description_subtitle.setText(
-            self._t(
-                "orbea.description.subtitle",
-                "Open the product's Features dialog and save its introduction and all feature cards. Older Orbea model pages are also supported.",
-            )
-        )
-        self._description_urls_label.setText(
-            self._t("orbea.description.urls", "Orbea product or model URLs")
-        )
-        self._description_urls_edit.setPlaceholderText(
-            self._t(
-                "orbea.description.urls.placeholder",
-                "One URL per line, for example:\nhttps://www.orbea.com/es-es/orca-m11eltd-pwr",
-            )
-        )
-        self._description_output_label.setText(
-            self._t("orbea.description.output", "Description output folder")
-        )
-        self._description_output_btn.setText(self._t("orbea.browse", "Browse"))
-        description_running = bool(
-            self._description_worker and self._description_worker.isRunning()
-        )
-        self._description_start_btn.setText(
-            self._t("orbea.description.stop", "Stop")
-            if description_running
-            else self._t("orbea.description.extract", "Extract descriptions")
-        )
-        self._description_open_btn.setText(
-            self._t("orbea.description.open_folder", "Open descriptions folder")
-        )
-        if not self._description_status_label.text():
-            self._description_status_label.setText(
-                self._t("orbea.description.ready", "Description extractor ready")
-            )
-        if not self._description_progress_label.text():
-            self._description_progress_label.setText(
-                self._t(
-                    "orbea.description.ready.detail",
-                    "Paste one or more /m/ URLs, then extract.",
-                )
-            )
-        if not self._stage_label.text():
-            self._stage_label.setText(self._t("orbea.ready", "Ready"))
-        if not self._eta_label.text():
-            self._eta_label.setText("ETA —")
-        if not self._progress_label.text():
-            self._progress_label.setText(self._t("orbea.ready.detail", "Choose filters, then start the complete workflow."))
-        stat_text = {
-            "scanned": self._t("orbea.stat.scanned", "Scanned"),
-            "matched": self._t("orbea.stat.matched", "Matched"),
-            "review": self._t("orbea.stat.review", "Review"),
-            "images": self._t("orbea.stat.images", "Table images"),
-            "unavailable": self._t("orbea.stat.unavailable", "Not available"),
-            "errors": self._t("orbea.stat.errors", "Errors"),
-        }
-        for key, text in stat_text.items():
-            self._stat_labels[key].setText(text)
-        self._table.setHorizontalHeaderLabels([
-            self._t("orbea.col.sku", "Variant SKU"),
-            self._t("orbea.col.product", "Pimbo product"),
-            self._t("orbea.col.match", "Match"),
-            self._t("orbea.col.url", "Orbea URL"),
-            self._t("orbea.col.geometry", "Geometry"),
-            self._t("orbea.col.size", "Size guide"),
-        ])
-        if not self._results_label.text():
-            self._results_label.setText(self._t("orbea.results.empty", "Results will appear here; Excel always contains the complete run."))
-        self._update_table_theme()
+        retranslate_orbea_screen(self)

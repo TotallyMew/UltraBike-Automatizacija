@@ -3,7 +3,7 @@ Main Application Window
 Manages navigation, state, and screen switching
 """
 
-from PySide6.QtWidgets import QWidget, QStackedWidget, QHBoxLayout, QApplication, QMessageBox
+from PySide6.QtWidgets import QWidget, QStackedWidget, QHBoxLayout, QApplication
 from PySide6.QtCore import Qt, QEvent, QTimer, QThread
 from PySide6.QtGui import QFont, QFontMetrics, QColor, QKeySequence, QShortcut
 from qfluentwidgets import FluentWindow, NavigationDisplayMode, NavigationItemPosition, FluentIcon, MessageBox, InfoBar, InfoBarPosition, isDarkTheme
@@ -42,6 +42,8 @@ from GUI_Qt.services import (
     ShutdownService,
     UpdateService,
 )
+from GUI_Qt.services.auth_flow import AuthFlowService
+from GUI_Qt.services.browser_session import BrowserSessionService
 
 
 class MainWindow(FluentWindow):
@@ -49,7 +51,7 @@ class MainWindow(FluentWindow):
 
     ROUTES = ROUTE_REGISTRY
     NAVIGATION_EXPAND_WIDTH = 240
-    NAVIGATION_CLICK_GUARD_MS = 500
+    NAVIGATION_CLICK_GUARD_MS = 180
 
     def __init__(self):
         super().__init__()
@@ -69,8 +71,7 @@ class MainWindow(FluentWindow):
         # Selenium's shared authenticated driver is single-owner. Long-running
         # tools (notably Orbea automation) use this cooperative lease so two
         # screens cannot navigate Pimbo at the same time.
-        self._browser_lease_lock = threading.Lock()
-        self._browser_lease_owner = None
+        self.browser_session_service = BrowserSessionService(self)
 
         # Database setup
         first_run = False
@@ -132,16 +133,9 @@ class MainWindow(FluentWindow):
         self.spotify_screen = None
         self.activity_screen = None
         self.translations_screen = None
-        self.basso_images_screen = None
-        self.pinarello_images_screen = None
         self.account_screen = None
         self.settings_screen = None
         self.info_screen = None
-        self.spec_checker_screen = None
-        self.castelli_url_getter_screen = None
-        self.castelli_image_downloader_screen = None
-        self.abus_url_getter_screen = None
-        self.oakley_url_getter_screen = None
         self.brand_url_screen = None
         self.brand_image_screen = None
         self.orbea_screen = None
@@ -158,6 +152,7 @@ class MainWindow(FluentWindow):
         self.shutdown_service = ShutdownService(self)
         self.update_service = UpdateService(self)
         self.error_service = ErrorPresentationService(self)
+        self.auth_flow_service = AuthFlowService(self)
 
         # Update check (best-effort; won't block app startup)
         self._update_check_scheduled = False
@@ -264,20 +259,15 @@ class MainWindow(FluentWindow):
             mapping = [
                 (getattr(self, 'full_history_screen', None), "nav.history"),
                 (getattr(self, 'product_lookup_screen', None), "nav.product_lookup"),
+                (getattr(self, 'brand_url_screen', None), "layout.url_finder"),
+                (getattr(self, 'brand_image_screen', None), "layout.image_downloader"),
                 (getattr(self, 'earnings_screen', None), "nav.earnings"),
                 (getattr(self, 'spotify_screen', None), "nav.spotify"),
                 (getattr(self, 'activity_screen', None), "nav.activity"),
                 (getattr(self, 'translations_screen', None), "nav.translations"),
-                (getattr(self, 'basso_images_screen', None), "nav.basso_images"),
-                (getattr(self, 'pinarello_images_screen', None), "nav.pinarello_images"),
                 (getattr(self, 'account_screen', None), "nav.account"),
                 (getattr(self, 'settings_screen', None), "nav.settings"),
                 (getattr(self, 'info_screen', None), "nav.info"),
-                (getattr(self, 'spec_checker_screen', None), "nav.spec_checker"),
-                (getattr(self, 'castelli_url_getter_screen', None), "nav.castelli_url_getter"),
-                (getattr(self, 'castelli_image_downloader_screen', None), "nav.castelli_images"),
-                (getattr(self, 'abus_url_getter_screen', None), "nav.abus_url_getter"),
-                (getattr(self, 'oakley_url_getter_screen', None), "nav.oakley_url_getter"),
                 (getattr(self, 'orbea_screen', None), "nav.orbea"),
                 (getattr(self, 'kross_screen', None), "nav.kross"),
                 (getattr(self, 'factor_screen', None), "nav.factor"),
@@ -365,21 +355,14 @@ class MainWindow(FluentWindow):
 
     def try_acquire_browser_lease(self, owner) -> bool:
         """Return True when *owner* may exclusively use the shared driver."""
-        with self._browser_lease_lock:
-            if self._browser_lease_owner in (None, owner):
-                self._browser_lease_owner = owner
-                return True
-            return False
+        return self.browser_session_service.try_acquire_lease(owner)
 
     def release_browser_lease(self, owner) -> None:
         """Release a lease held by *owner* without disturbing another tool."""
-        with self._browser_lease_lock:
-            if self._browser_lease_owner == owner:
-                self._browser_lease_owner = None
+        self.browser_session_service.release_lease(owner)
 
     def browser_lease_owner(self):
-        with self._browser_lease_lock:
-            return self._browser_lease_owner
+        return self.browser_session_service.lease_owner()
 
     def _init_navigation(self):
         """Initialize navigation sidebar"""
@@ -546,36 +529,15 @@ class MainWindow(FluentWindow):
 
     def _install_navigation_item_click_guard(self, item, route_key: str) -> None:
         """Make every navigation-tree click atomic and bounce-resistant."""
-        try:
-            # NavigationTreeWidget animates its geometry even for leaf routes.
-            # Replacing that private toggler prevents both parent and child rows
-            # from being left mid-animation by a duplicate mouse release.
-            original_handler = item._onClicked
-            item.itemWidget.itemClicked.disconnect(original_handler)
-        except Exception:
-            # Keep the library's normal behavior if its internal API changes.
-            return
+        from GUI_Qt.styles.fluent_compat import install_navigation_click_guard
 
-        try:
-            callback = (
-                lambda triggered=False, click_arrow=False, nav_item=item, key=route_key: (
-                    MainWindow._on_navigation_item_clicked(
-                        self,
-                        nav_item,
-                        key,
-                        bool(triggered),
-                        bool(click_arrow),
-                    )
-                )
-            )
-            item._ultrabike_click_guard = callback
-            item.itemWidget.itemClicked.connect(callback)
-        except Exception:
-            # Never leave an item without a click handler if reconnecting fails.
-            try:
-                item.itemWidget.itemClicked.connect(original_handler)
-            except Exception:
-                pass
+        install_navigation_click_guard(
+            item,
+            route_key,
+            lambda nav_item, key, triggered, click_arrow: MainWindow._on_navigation_item_clicked(
+                self, nav_item, key, triggered, click_arrow
+            ),
+        )
 
     def _on_navigation_item_clicked(
         self,
@@ -643,44 +605,7 @@ class MainWindow(FluentWindow):
 
     def get_unlocked_master_password(self, parent=None):
         """Return cached master password, or prompt the user to unlock."""
-        try:
-            if self._unlocked_master_password and self.credential_manager.verify_master_password(self._unlocked_master_password):
-                return self._unlocked_master_password
-        except Exception:
-            pass
-
-        if not self.credential_manager.has_master_password():
-            return None
-
-        try:
-            from qfluentwidgets import MessageBox, PasswordLineEdit
-
-            dialog_parent = parent if parent is not None else self
-            dialog = MessageBox(
-                self.i18n.tr("master.prompt.title"),
-                self.i18n.tr("master.prompt.subtitle"),
-                dialog_parent,
-            )
-
-            pw = PasswordLineEdit()
-            pw.setPlaceholderText(self.i18n.tr("master.password.placeholder"))
-            pw.setMinimumWidth(SIZES['dialog_min_width'])
-            pw.returnPressed.connect(lambda: dialog.accept())
-            dialog.textLayout.addWidget(pw)
-            dialog.yesButton.setText(self.i18n.tr("master.unlock"))
-            dialog.cancelButton.setText(self.i18n.tr("common.cancel"))
-
-            if not dialog.exec():
-                return None
-
-            candidate = pw.text()
-            if self.credential_manager.verify_master_password(candidate):
-                self._unlocked_master_password = candidate
-                return candidate
-
-            return None
-        except Exception:
-            return None
+        return self.auth_flow_service.get_unlocked_master_password(parent=parent)
 
     def _apply_nav_item_text(self, item, text: str) -> None:
         """Apply full accessible text and a width-aware visible label."""
@@ -784,16 +709,9 @@ class MainWindow(FluentWindow):
                 getattr(self, "spotify_screen", None),
                 getattr(self, "activity_screen", None),
                 getattr(self, "translations_screen", None),
-                getattr(self, "basso_images_screen", None),
-                getattr(self, "pinarello_images_screen", None),
                 getattr(self, "account_screen", None),
                 getattr(self, "settings_screen", None),
                 getattr(self, "info_screen", None),
-                getattr(self, "spec_checker_screen", None),
-                getattr(self, "castelli_url_getter_screen", None),
-                getattr(self, "castelli_image_downloader_screen", None),
-                getattr(self, "abus_url_getter_screen", None),
-                getattr(self, "oakley_url_getter_screen", None),
                 getattr(self, "orbea_screen", None),
                 getattr(self, "kross_screen", None),
                 getattr(self, "factor_screen", None),
@@ -903,8 +821,49 @@ class MainWindow(FluentWindow):
 
         _add("Ctrl+,", lambda: self.open_route("settings"))
         _add("Ctrl+Shift+R", self.reconnect_browser)
+        _add("Ctrl+F", self._focus_current_search)
         _add("F6", lambda: self._cycle_focus(False))
         _add("Shift+F6", lambda: self._cycle_focus(True))
+
+    def _focus_current_search(self) -> None:
+        """Focus the active screen's primary search box when Ctrl+F is pressed."""
+        stack = getattr(self, "content_stack", None)
+        screen = stack.currentWidget() if stack is not None else None
+        if screen is None:
+            return
+        candidates = (
+            getattr(screen, "search_input", None),
+            getattr(screen, "search", None),
+            getattr(getattr(screen, "_products_toolbar", None), "search", None),
+        )
+        for widget in candidates:
+            if widget is not None and widget.isVisible() and widget.isEnabled():
+                widget.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                if hasattr(widget, "selectAll"):
+                    widget.selectAll()
+                return
+        # Fallback: first visible editable QLineEdit in current screen
+        from PySide6.QtWidgets import QLineEdit
+        for edit in screen.findChildren(QLineEdit):
+            if edit.isVisible() and edit.isEnabled() and not edit.isReadOnly():
+                edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                edit.selectAll()
+                return
+
+    @staticmethod
+    def _first_focusable_widget(container):
+        if container is None:
+            return None
+        if container.focusPolicy() != Qt.FocusPolicy.NoFocus and container.isEnabled():
+            return container
+        for child in container.findChildren(QWidget):
+            if (
+                child.isVisible()
+                and child.isEnabled()
+                and child.focusPolicy() not in (Qt.FocusPolicy.NoFocus,)
+            ):
+                return child
+        return container
 
     def _cycle_focus(self, backwards: bool = False) -> None:
         """Move focus between navigation, the top bar, and page content."""
@@ -928,7 +887,9 @@ class MainWindow(FluentWindow):
         target = targets[(current + step) % len(targets)]
         if target is self.content_stack and self.content_stack.currentWidget() is not None:
             target = self.content_stack.currentWidget()
-        target.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        focus_widget = self._first_focusable_widget(target)
+        if focus_widget is not None:
+            focus_widget.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _sync_navigation_for_width(self, force: bool = False) -> None:
         """Keep the navigation usable without crowding minimum-size pages."""
@@ -1147,14 +1108,10 @@ class MainWindow(FluentWindow):
 
     def _polish_screen(self, screen) -> None:
         """Apply cross-screen responsive and assistive-technology defaults."""
-        def _apply() -> None:
-            apply_screen_palette(screen)
-            enforce_transparent_labels(screen)
-            enforce_responsive_text(screen)
-            apply_accessibility_defaults(screen)
-
-        _apply()
-        QTimer.singleShot(0, _apply)
+        apply_screen_palette(screen)
+        enforce_transparent_labels(screen)
+        enforce_responsive_text(screen)
+        apply_accessibility_defaults(screen)
 
     def _show_screen(self, screen):
         """Show a specific screen in content stack"""
@@ -1177,20 +1134,7 @@ class MainWindow(FluentWindow):
 
     def _check_session(self):
         """Check for valid session and show appropriate screen"""
-
-        if self.credential_manager.has_master_password():
-            if self.credential_manager.session_manager.validate_session():
-                # Valid session exists - auto-login
-                email, password = self.credential_manager.get_saved_credentials()
-                if email and password:
-                    self._auto_login(email, password)
-                    return
-
-            # Master password exists but session expired
-            self._show_master_password_prompt()
-        else:
-            # First run - setup master password
-            self._show_master_password_setup()
+        self.auth_flow_service.check_session()
 
     def _show_loading(self, message):
         """Show loading screen"""
@@ -1208,103 +1152,39 @@ class MainWindow(FluentWindow):
         self.stackedWidget.setCurrentWidget(self._loading_widget)
         self._polish_screen(self._loading_widget)
 
+    def _hide_loading(self) -> None:
+        """Restore the active application container (or login screen) from LoadingWidget."""
+        if self._loading_widget is not None:
+            self._loading_widget.hide()
+        if self._main_container is not None and self.current_user:
+            self.stackedWidget.setCurrentWidget(self._main_container, popOut=False)
+            self._set_authenticated_shell_visible(True)
+        elif self.login_screen is not None:
+            self.stackedWidget.setCurrentWidget(self.login_screen, popOut=False)
+            self._set_authenticated_shell_visible(False)
+
+    def _replace_auth_dialog(self, attr_name: str, widget) -> None:
+        self.auth_flow_service.replace_auth_dialog(attr_name, widget)
+
     def _show_master_password_setup(self):
         """Show master password setup screen (first run)"""
-        from GUI_Qt.dialogs.MasterPasswordDialog import MasterPasswordSetupDialog
-
-        def on_complete(master_password):
-            self._unlocked_master_password = master_password
-            # Master password created, now show login
-            self.show_login()
-
-        setup_screen = MasterPasswordSetupDialog(self, on_complete)
-        self.stackedWidget.addWidget(setup_screen)
-        self.stackedWidget.setCurrentWidget(setup_screen)
-        self._polish_screen(setup_screen)
+        self.auth_flow_service.show_master_password_setup()
 
     def _show_master_password_prompt(self):
         """Show master password prompt (session expired)"""
-        from GUI_Qt.dialogs.MasterPasswordDialog import MasterPasswordPromptDialog
-
-        def on_success(email, password):
-            try:
-                # Prompt dialog caches this too, but keep it here for safety
-                if hasattr(self, "_unlocked_master_password") and self._unlocked_master_password:
-                    pass
-            except Exception:
-                pass
-            if email and password:
-                # Master password verified, auto-login
-                self._auto_login(email, password)
-            else:
-                self.show_login(prefill_email=email or "")
-
-        prompt_screen = MasterPasswordPromptDialog(self, on_success)
-        self.stackedWidget.addWidget(prompt_screen)
-        self.stackedWidget.setCurrentWidget(prompt_screen)
-        self._polish_screen(prompt_screen)
+        self.auth_flow_service.show_master_password_prompt()
 
     def _auto_login(self, email, password):
         """Auto-login with saved credentials"""
-        from GUI_Qt.workers.login_workers import PimboLoginWorker
-
-        # Show loading
-        self._show_loading(self.i18n.tr("loading.connecting"))
-
-        # While the Selenium login thread runs, build the heavy screens so
-        # switching later doesn't stutter.
-        try:
-            self.start_screen_preload()
-        except Exception:
-            pass
-
-        # Start auto-login worker
-        worker = PimboLoginWorker(
-            email,
-            password,
-            self.settings.get_browser_choice() or "Chrome",
-            self.credential_manager,
-            self.i18n.tr,
-        )
-
-        def on_complete(success, _message, driver):
-            if success:
-                self.current_user = email
-                self.driver = driver
-                self.credential_manager.create_session(email, password)
-                self.show_main()
-            else:
-                try:
-                    self.cancel_screen_preload()
-                except Exception:
-                    pass
-                self.show_login(
-                    prefill_email=email,
-                    saved_login_failed=True,
-                )
-
-        worker.result.connect(on_complete)
-        worker.start()
-        self._auto_login_worker = worker  # Keep reference
+        self.auth_flow_service.auto_login(email, password)
 
     def show_login(self, prefill_email: str = "", prefill_password: str = "", saved_login_failed: bool = False):
         """Show login screen"""
-        from GUI_Qt.screens.LoginScreen import LoginScreen
-
-        self._set_authenticated_shell_visible(False)
-        if not self.login_screen:
-            self.login_screen = LoginScreen(self)
-
-        if self.stackedWidget.indexOf(self.login_screen) < 0:
-            self.stackedWidget.addWidget(self.login_screen)
-        self.stackedWidget.setCurrentWidget(self.login_screen)
-        self._polish_screen(self.login_screen)
-        try:
-            self.login_screen.prefill_credentials(prefill_email, prefill_password)
-            if saved_login_failed:
-                self.login_screen.show_saved_login_failed_message()
-        except Exception:
-            pass
+        self.auth_flow_service.show_login(
+            prefill_email=prefill_email,
+            prefill_password=prefill_password,
+            saved_login_failed=saved_login_failed,
+        )
 
     def show_main(self):
         """Show main application with navigation"""
@@ -1322,16 +1202,22 @@ class MainWindow(FluentWindow):
                 on_account=lambda: self.open_route("account"),
                 on_settings=lambda: self.open_route("settings"),
                 on_activity=lambda: self.open_route("activity"),
+                on_timer=lambda: self.open_route("earnings"),
             )
             self.operation_tracker.runningCountChanged.connect(
                 self.top_bar.update_running_jobs
             )
             self.top_bar.update_running_jobs(self.operation_tracker.running_count())
+            self._topbar_timer = QTimer(self)
+            self._topbar_timer.setInterval(1000)
+            self._topbar_timer.timeout.connect(self.sync_topbar_timer)
         else:
             try:
                 self.top_bar.update_user(self._get_topbar_user_text())
             except Exception:
                 pass
+        self.browser_session_service.sync_topbar_status()
+        self.sync_topbar_timer()
 
         # Build the authenticated shell once. Recreating it after every logout
         # leaked stacked widgets and discarded the current page state.
@@ -1399,24 +1285,7 @@ class MainWindow(FluentWindow):
 
     def on_login_success(self, email, driver):
         """Called when login succeeds"""
-        self.current_user = email
-        self.driver = driver
-
-        # Create session if login screen has password
-        if hasattr(self, 'login_screen') and self.login_screen:
-            password = getattr(self.login_screen, 'password', None)
-            if password:
-                self.credential_manager.create_session(email, password)
-
-                # Persist encrypted credentials if master password is available
-                master = self.get_unlocked_master_password(parent=self.login_screen)
-                if master:
-                    try:
-                        self.credential_manager.save_credentials(email, password, master)
-                    except Exception:
-                        pass
-
-        self.show_main()
+        self.auth_flow_service.on_login_success(email, driver)
 
     def _get_topbar_user_text(self) -> str:
         """Return what the top bar should display for the current user."""
@@ -1440,137 +1309,47 @@ class MainWindow(FluentWindow):
             except Exception:
                 pass
 
+    def sync_topbar_timer(self) -> None:
+        """Keep the TopBar ambient timer pill synced whenever an Earnings session is active."""
+        top_bar = getattr(self, "top_bar", None)
+        timer = getattr(self, "_topbar_timer", None)
+        if top_bar is None or not hasattr(top_bar, "update_timer_status"):
+            return
+        try:
+            snapshot = self.earnings_manager.timer_snapshot()
+        except Exception:
+            snapshot = None
+        if snapshot is None:
+            top_bar.update_timer_status(None, "")
+            if timer is not None and timer.isActive():
+                timer.stop()
+            return
+        from GUI_Qt.earnings.presentation import duration
+
+        shown = (
+            snapshot.remaining_seconds
+            if snapshot.mode == "countdown" and not snapshot.allow_overtime
+            else snapshot.elapsed_seconds
+        )
+        top_bar.update_timer_status(snapshot.status, duration(shown))
+        if timer is not None:
+            if snapshot.status == "running":
+                if not timer.isActive():
+                    timer.start()
+            elif timer.isActive():
+                timer.stop()
+
     def _is_driver_alive(self) -> bool:
         """Best-effort check whether the current Selenium driver is still usable."""
-        if not self.driver:
-            return False
-        try:
-            _ = self.driver.current_url
-            return True
-        except Exception:
-            try:
-                self.driver = None
-            except Exception:
-                pass
-            return False
+        return self.browser_session_service.is_driver_alive()
 
     def reconnect_browser(self):
         """Recreate Selenium driver and re-login using the 24h session, if available."""
-        from qfluentwidgets import InfoBar, InfoBarPosition
-        from PySide6.QtCore import Qt
-        from Database.SessionManager import SessionManager
-        from GUI_Qt.workers.login_workers import PimboLoginWorker
-
-        if self._is_driver_alive():
-            InfoBar.success(
-                title=self.i18n.tr("topbar.reconnect.ok.title"),
-                content=self.i18n.tr("topbar.reconnect.ok.content"),
-                orient=Qt.Orientation.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=2000,
-                parent=self,
-            )
-            return
-
-        try:
-            email, password = SessionManager(self.db).get_credentials_from_session()
-        except Exception as error:
-            email, password = "", ""
-            session_error = str(error)
-        else:
-            session_error = ""
-        if not (email and password):
-            InfoBar.error(
-                title=self.i18n.tr("topbar.reconnect.title"),
-                content=session_error or self.i18n.tr("topbar.reconnect.no_session"),
-                orient=Qt.Orientation.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=4000,
-                parent=self,
-            )
-            return
-
-        worker = PimboLoginWorker(
-            email,
-            password,
-            self.settings.get_browser_choice() or "Chrome",
-            self.credential_manager,
-            self.i18n.tr,
-        )
-
-        def _done(success: bool, message: str, driver):
-            if success:
-                self.driver = driver
-                self.current_user = email
-                self.refresh_topbar_user()
-                InfoBar.success(
-                    title=self.i18n.tr("topbar.reconnect.title"),
-                    content=message,
-                    orient=Qt.Orientation.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP,
-                    duration=2500,
-                    parent=self,
-                )
-            else:
-                if message == self.i18n.tr("login.invalid_credentials"):
-                    message = self.i18n.tr("topbar.reconnect.login_failed")
-                InfoBar.error(
-                    title=self.i18n.tr("topbar.reconnect.title"),
-                    content=message,
-                    orient=Qt.Orientation.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP,
-                    duration=4000,
-                    parent=self,
-                )
-
-        worker.result.connect(_done)
-        worker.start()
-        self._reconnect_worker = worker
+        self.browser_session_service.reconnect()
 
     def logout(self):
         """Logout and return to login"""
-        if not self._can_leave_current_screen():
-            self._restore_current_navigation_selection()
-            return
-        if not self._confirm_stop_active_work():
-            return
-        if not self._stop_orbea_automation_for_shutdown():
-            InfoBar.warning(
-                title=self.i18n.tr("orbea.shutdown.title"),
-                content=self.i18n.tr("orbea.shutdown.wait"),
-                orient=Qt.Orientation.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=5000,
-                parent=self,
-            )
-            return
-        if not self._stop_background_work():
-            InfoBar.warning(
-                title=self.i18n.tr("shutdown.wait.title"),
-                content=self.i18n.tr("shutdown.wait.content"),
-                position=InfoBarPosition.TOP,
-                duration=5000,
-                parent=self,
-            )
-            return
-        if self.driver:
-            try:
-                self.driver.quit()
-            except Exception:
-                pass
-            self.driver = None
-        self.current_user = None
-        self._current_route = None
-
-        # Hide navigation bar
-        self._set_authenticated_shell_visible(False)
-
-        self.show_login()
+        self.auth_flow_service.logout()
 
     def _stop_orbea_automation_for_shutdown(self, wait_ms: int = 5000) -> bool:
         """Ask the Orbea worker to checkpoint before its shared driver is closed."""
@@ -1608,7 +1387,7 @@ class MainWindow(FluentWindow):
 
     def closeEvent(self, event):
         """Checkpoint long-running automation before closing application resources."""
-        if not self._can_leave_current_screen():
+        if not self.navigation_service.confirm_unsaved_edits():
             event.ignore()
             return
         if not self._confirm_stop_active_work():
@@ -1619,33 +1398,48 @@ class MainWindow(FluentWindow):
         except Exception:
             snapshot = None
         if snapshot is not None and snapshot.status == "running":
-            dialog = QMessageBox(self)
-            dialog.setWindowTitle(self.i18n.tr("earnings.exit.title"))
-            dialog.setText(self.i18n.tr("earnings.exit.body"))
-            keep_button = dialog.addButton(
-                self.i18n.tr("earnings.exit.keep"), QMessageBox.ButtonRole.AcceptRole
+            from qfluentwidgets import MessageBoxBase, SubtitleLabel, BodyLabel, PushButton
+            choice = {"action": "cancel"}
+
+            class _RunningTimerExitDialog(MessageBoxBase):
+                def __init__(self, parent, title_text, body_text, keep_text, pause_text, cancel_text):
+                    super().__init__(parent)
+                    self.viewLayout.addWidget(SubtitleLabel(title_text, self))
+                    body_lbl = BodyLabel(body_text, self)
+                    body_lbl.setWordWrap(True)
+                    self.viewLayout.addWidget(body_lbl)
+                    self.keep_btn = PushButton(keep_text, self)
+                    self.keep_btn.clicked.connect(self._keep)
+                    self.buttonLayout.insertWidget(0, self.keep_btn)
+                    self.yesButton.setText(pause_text)
+                    self.cancelButton.setText(cancel_text)
+                    self.yesButton.clicked.connect(lambda: choice.__setitem__("action", "pause"))
+                    self.cancelButton.clicked.connect(lambda: choice.__setitem__("action", "cancel"))
+
+                def _keep(self):
+                    choice["action"] = "keep"
+                    self.accept()
+
+            dialog = _RunningTimerExitDialog(
+                self,
+                self.i18n.tr("earnings.exit.title"),
+                self.i18n.tr("earnings.exit.body"),
+                self.i18n.tr("earnings.exit.keep"),
+                self.i18n.tr("earnings.exit.pause"),
+                self.i18n.tr("common.cancel"),
             )
-            pause_button = dialog.addButton(
-                self.i18n.tr("earnings.exit.pause"), QMessageBox.ButtonRole.DestructiveRole
-            )
-            cancel_button = dialog.addButton(
-                self.i18n.tr("common.cancel"), QMessageBox.ButtonRole.RejectRole
-            )
-            dialog.setDefaultButton(pause_button)
             dialog.exec()
-            clicked = dialog.clickedButton()
-            if clicked is cancel_button:
+            if choice["action"] == "cancel":
                 event.ignore()
                 return
-            if clicked is pause_button:
+            if choice["action"] == "pause":
                 try:
                     self.earnings_manager.pause_session()
                 except Exception:
                     event.ignore()
                     return
-            # Keep-running deliberately leaves the persisted segment open.  On
+            # Keep-running deliberately leaves the persisted segment open. On
             # next launch elapsed wall time is recovered from its UTC timestamp.
-            _ = keep_button
         if not self._stop_orbea_automation_for_shutdown():
             event.ignore()
             return
@@ -1660,9 +1454,12 @@ class MainWindow(FluentWindow):
             event.ignore()
             return
         try:
-            if self.driver:
-                self.driver.quit()
-                self.driver = None
+            self.browser_session_service.close_driver(timeout=3.0)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "spotify_manager", None) is not None:
+                self.spotify_manager.close()
         except Exception:
             pass
         try:
@@ -1671,6 +1468,11 @@ class MainWindow(FluentWindow):
             pass
         try:
             self.db.close()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "logger", None) is not None:
+                self.logger.session_end()
         except Exception:
             pass
         super().closeEvent(event)

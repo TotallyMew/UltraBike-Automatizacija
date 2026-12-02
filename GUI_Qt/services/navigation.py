@@ -54,6 +54,30 @@ class NavigationService:
             pass
         return True
 
+    def confirm_unsaved_edits(self) -> bool:
+        """Check only unsaved form edits on the current screen (used before logout/close)."""
+        main = self.main
+        stack = getattr(main, "content_stack", None)
+        screen = stack.currentWidget() if stack is not None else None
+        # Only prompt for form-level unsaved-changes guards (e.g. SettingsScreen),
+        # not worker-busy guards which ShutdownService.confirm_stop() handles.
+        if screen is None:
+            return True
+        if getattr(screen, "has_unsaved_changes", None):
+            guard = getattr(screen, "request_navigation_away", None)
+            if callable(guard):
+                try:
+                    return bool(guard())
+                except Exception as error:
+                    try:
+                        main.logger.error(
+                            "Navigation", "Unsaved-change guard failed", exception=error
+                        )
+                    except Exception:
+                        pass
+                    return False
+        return True
+
     def can_leave_current(self, target_route: str | None = None) -> bool:
         main = self.main
         stack = getattr(main, "content_stack", None)
@@ -74,7 +98,7 @@ class NavigationService:
                                        and (not running or screen is owner))
             if (running or owner is not None) and not can_view_background:
                 InfoBar.warning(title=main.i18n.tr("common.warning"),
-                    content=main.i18n.tr("kross.browser.busy"), parent=main)
+                    content=main.i18n.tr("browser.busy"), parent=main)
                 return False
             return True
         except Exception as error:

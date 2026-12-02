@@ -2,12 +2,14 @@
 
 KROSS renders wide geometry tables inside a horizontally scrollable
 ``div.dimensions-table``.  Screenshotting that div directly only captures its
-visible client width.  Before taking the screenshot we expand the container to
-the table's full ``scrollWidth`` and remove clipping from its ancestors.
+visible client width, and Chrome's element screenshots can also omit rows above
+the viewport. Expand the layout, capture document coordinates beyond the viewport,
+and verify both dimensions before publishing either image and its capture record.
 """
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import time
@@ -16,8 +18,13 @@ from pathlib import Path
 from typing import Any
 
 
-DIMENSIONS_IMAGE_NAME = "dimensions-table.png"
-SIZE_CHART_IMAGE_NAME = "size-height-table.png"
+from .table_packages import (
+    DIMENSIONS_IMAGE_NAME,
+    SIZE_CHART_IMAGE_NAME,
+    TABLE_CAPTURE_VERSION,
+    write_table_manifest,
+)
+
 DIMENSIONS_CONTAINER_SELECTOR = "#choose_size div.dimensions-table, div.dimensions-table"
 
 LABEL_TRANSLATIONS = {
@@ -143,12 +150,24 @@ table.style.setProperty('max-width', 'none', 'important');
 
 let ancestor = container.parentElement;
 while (ancestor && ancestor !== document.body) {
-    ancestor.style.setProperty('overflow-x', 'visible', 'important');
+    ancestor.style.setProperty('overflow', 'visible', 'important');
+    ancestor.style.setProperty('max-height', 'none', 'important');
     ancestor.style.setProperty('max-width', 'none', 'important');
     ancestor = ancestor.parentElement;
 }
 document.documentElement.style.setProperty('min-width', `${tableWidth}px`, 'important');
 document.body.style.setProperty('min-width', `${tableWidth}px`, 'important');
+for (const root of [document.documentElement, document.body]) {
+    root.style.setProperty('overflow', 'visible', 'important');
+    root.style.setProperty('max-height', 'none', 'important');
+    root.style.setProperty('height', 'auto', 'important');
+}
+// Sticky headings must stay in their own rows when capturing outside the viewport.
+for (const cell of table.querySelectorAll('*')) {
+    if (['sticky', 'fixed'].includes(getComputedStyle(cell).position)) {
+        cell.style.setProperty('position', 'static', 'important');
+    }
+}
 
 const captureWidth = Math.ceil(container.getBoundingClientRect().width);
 const tableRect = table.getBoundingClientRect();
@@ -168,6 +187,61 @@ return {
     sizeChartHeight,
 };
 """
+
+
+MEASURE_TABLE_JS = r"""
+const table = arguments[0], rect = table.getBoundingClientRect();
+const rows = Array.from(table.rows);
+return {
+    x: rect.left + window.scrollX, y: rect.top + window.scrollY,
+    pixelRatio: window.devicePixelRatio || 1,
+    tableWidth: Math.ceil(rect.width), tableHeight: Math.ceil(rect.height),
+    sizeChartHeight: rows.length >= 2 ? Math.ceil(rows[1].getBoundingClientRect().bottom - rect.top) : 0,
+    labels: rows.map(row => (row.cells[0]?.textContent || '').trim()),
+};
+"""
+
+
+def _capture_full_table(driver: Any, table: Any, destination: Path) -> dict[str, Any]:
+    """Capture document coordinates, never a viewport-clipped element PNG."""
+    metrics = driver.execute_script(MEASURE_TABLE_JS, table)
+    width, height = int(metrics["tableWidth"]), int(metrics["tableHeight"])
+    if min(width, height) < 20 or max(width, height) > 16000:
+        raise RuntimeError("The KROSS table has an invalid capture size")
+    if metrics.get("labels", [])[:2] != ["SIZE", "HEIGHT (CM)"]:
+        raise RuntimeError("The KROSS table does not start with SIZE and HEIGHT (CM)")
+    if not 0 < int(metrics["sizeChartHeight"]) <= height:
+        raise RuntimeError("The KROSS size rows have an invalid height")
+    browser_name = str(driver.capabilities.get("browserName", "")).casefold()
+    if browser_name in {"chrome", "chromium", "msedge", "microsoftedge"}:
+        clip = {key: metrics[key] for key in ("x", "y")}
+        # CDP emits device pixels. Keep output and the SIZE/HEIGHT crop in the
+        # same CSS-pixel coordinates on Windows at 125%/150% display scaling.
+        clip.update(width=width, height=height, scale=1 / metrics["pixelRatio"])
+        result = driver.execute_cdp_cmd("Page.captureScreenshot", {
+            "format": "png", "fromSurface": True, "captureBeyondViewport": True, "clip": clip,
+        })
+        destination.write_bytes(base64.b64decode(result["data"]))
+    else:
+        # Firefox's native full-page capture includes content beyond the window.
+        # Crop using document coordinates rather than WebDriver element scrolling.
+        from io import BytesIO
+        from PIL import Image
+
+        capture = getattr(driver, "get_full_page_screenshot_as_png", None)
+        if not callable(capture):
+            raise RuntimeError("This browser cannot capture a complete KROSS table; use Chrome, Edge or Firefox")
+        with Image.open(BytesIO(capture())) as page:
+            ratio = metrics["pixelRatio"]
+            x, y = round(metrics["x"] * ratio), round(metrics["y"] * ratio)
+            right, bottom = round((metrics["x"] + width) * ratio), round((metrics["y"] + height) * ratio)
+            if x < 0 or y < 0 or right > page.width or bottom > page.height:
+                raise RuntimeError("The full-page screenshot does not contain the complete KROSS table")
+            image = page.crop((x, y, right, bottom))
+            if image.size != (width, height):
+                image = image.resize((width, height), Image.Resampling.LANCZOS)
+            image.save(destination, "PNG")
+    return metrics
 
 
 def _visible_elements(driver: Any, selector: str) -> list[Any]:
@@ -397,7 +471,8 @@ def capture_kross_dimensions_table(
     container = container or _wait_for_container(driver, timeout)
 
     translations = {normalize_label(key): value for key, value in LABEL_TRANSLATIONS.items()}
-    metrics = _validate_capture_metrics(
+    _wait_for_fonts(driver)
+    _validate_capture_metrics(
         driver.execute_script(
             PREPARE_TABLE_JS,
             DIMENSIONS_CONTAINER_SELECTOR,
@@ -413,7 +488,7 @@ def capture_kross_dimensions_table(
     container = _wait_for_container(driver, min(timeout, 3.0))
     table = container.find_element(By.CSS_SELECTOR, "table")
     driver.execute_script(
-        "arguments[0].scrollIntoView({block:'center', inline:'center'});",
+        "arguments[0].scrollIntoView({block:'start', inline:'start', behavior:'instant'});",
         table,
     )
     _wait_for_fonts(driver)
@@ -431,23 +506,20 @@ def capture_kross_dimensions_table(
     temporary.unlink(missing_ok=True)
     size_temporary.unlink(missing_ok=True)
     try:
-        if not table.screenshot(str(temporary)):
-            raise RuntimeError("Selenium did not save the KROSS dimensions PNG")
+        metrics = _capture_full_table(driver, table, temporary)
+        dimensions = _prepare_screenshot(temporary)
+        expected = (int(metrics["tableWidth"]), int(metrics["tableHeight"]))
+        if dimensions != expected:
+            raise RuntimeError(f"KROSS dimensions PNG is clipped or scaled ({dimensions}, expected {expected})")
         _save_size_chart_crop(
             temporary,
             size_temporary,
             int(metrics.get("sizeChartHeight") or 0),
         )
-        dimensions = _prepare_screenshot(temporary)
-        # The PNG must never be narrower than the expanded full table that was
-        # measured immediately before capture.
-        if dimensions[0] < int(metrics["tableWidth"]):
-            raise RuntimeError(
-                "KROSS dimensions PNG is horizontally clipped "
-                f"({dimensions[0]}px of {metrics['tableWidth']}px)"
-            )
         os.replace(temporary, destination)
         os.replace(size_temporary, size_chart_destination)
+        write_table_manifest(destination.parent, page_url, metrics,
+                             geometry_path=destination, size_path=size_chart_destination)
         return dimensions
     except Exception:
         temporary.unlink(missing_ok=True)

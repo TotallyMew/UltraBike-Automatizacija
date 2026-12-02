@@ -7,6 +7,57 @@ are generated from the installer and are not a substitute for this history.
 
 ### Changed
 
+- KROSS collection and uploads can use 1–4 browser windows. Each bicycle's
+  variants stay together, uploads use separate signed-in PIMBO sessions, and
+  Stop finishes active products before closing extra windows.
+
+- KROSS table captures include all rows and columns beyond the browser viewport,
+  verify the full PNG dimensions, and record the source and file hashes. Old or
+  modified table pairs are blocked from upload. **Repair all downloaded tables**
+  refreshes every local package before replacing PIMBO Size Tables and Geometry;
+  other stages are not run. Verified downloads are reused when retrying a repair.
+
+- Description verification accepts HugeRTE's single NBSP filler in an otherwise
+  empty div while still checking nonbreaking spaces in content and preformatted
+  text. KROSS wheel sizes written as two apostrophes (for example `28''`) are
+  parsed, and the local package loader excludes its `upload-reports` directory.
+
+- Description reads now use HugeRTE's HTML export API for the visible editor,
+  excluding video preview wrappers, selection overlays and resize handles while
+  restoring the original media attributes. Equivalent boolean media attributes
+  compare equally; missing or changed video content still fails verification.
+
+- Description verification accepts HugeRTE's removal of plain span wrappers and
+  source.alt attributes, plus normal HTML whitespace cleanup. Text, image/link
+  targets, formatting and preformatted whitespace remain checked; actual mismatches
+  still save the original HTML and detailed diff reports.
+
+- KROSS automation now has product/model/status search, visible-row and status
+  selection, SKU include/exclude controls, saved stage preferences and a responsive
+  source/review/upload layout. Live run summaries and persistent, filterable logs
+  accompany the same detailed run board used by Orbea, with grouped failure causes,
+  technical details, Excel export and actions for failed or not-started products.
+  KROSS collection, upload stage order, Save rules and sequential execution remain
+  unchanged; retries run the original selected stages through the normal pipeline.
+
+- Description paste verifies the retained HTML and saves comparison failures as
+  source/retained HTML, a text diff and a side-by-side report with a change summary.
+  Failed KROSS rows offer View description diff; saved results retain its path.
+
+- Orbea automation opens when its optional colour-mapping catalogue is missing
+  or invalid. The mapping panel explains the problem and can reload the file;
+  model copying stays disabled until the mapping is valid.
+
+- KROSS specification pre-fill updates only model, colour, paint finish, wheel
+  size and available frame sizes. Existing component and weight values are
+  preserved; component source data stays available to Specifications MagicAI.
+  The stage label and help text now describe this limited scope.
+
+- Pimbo supplier scans resolve product cells by their column headers, fixing
+  false non-KROSS errors with a separate image column or hidden optional columns.
+  Missing brands are accepted only when the title starts with the supplier name;
+  conflicting brands still stop the scan and identify the product and brand.
+
 - Orbea Add product can import Excel rows with SKU, name, TTCC code and supplier
   URL in columns A/B/C/E, with optional headers. Valid rows join the current list;
   existing SKUs update in place, duplicates are counted and invalid/conflicting

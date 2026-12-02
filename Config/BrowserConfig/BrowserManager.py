@@ -1,5 +1,5 @@
+import logging
 import os
-import time
 import requests
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service as ChromeService
@@ -11,20 +11,33 @@ from selenium.webdriver.edge.options import Options as EdgeOptions
 from webdriver_manager.chrome import ChromeDriverManager
 from webdriver_manager.firefox import GeckoDriverManager
 from webdriver_manager.microsoft import EdgeChromiumDriverManager
-from selenium.webdriver.common.by import By
+
+_logger = logging.getLogger(__name__)
+
 
 class InternetChecker:
     @staticmethod
-    def check_connection(url='http://www.google.com'):
+    def check_connection(url='https://www.google.com/generate_204'):
         try:
             requests.get(url, timeout=5)
             return True
-        except requests.ConnectionError:
+        except requests.RequestException:
             return False
 
+
 class BrowserManager:
-    def __init__(self):
+    def __init__(self, logger=None):
         self.internet_checker = InternetChecker()
+        self.logger = logger
+
+    def _log_error(self, message: str, exc: Exception) -> None:
+        if self.logger is not None and hasattr(self.logger, "error"):
+            try:
+                self.logger.error("BrowserManager", message, exception=exc)
+                return
+            except Exception:
+                pass
+        _logger.exception("%s: %s", message, exc)
 
     def setup_browser(self, browser_choice, retry_callback, cancel_callback=None):
         """Setup browser.
@@ -67,8 +80,7 @@ class BrowserManager:
                     return None
                 return driver
             except Exception as e:
-                # Error: Error setting up browser: {e}
-                # Error: Closing program, browser not found.
+                self._log_error(f"Error setting up {browser_choice} browser", e)
                 return None
 
     def _setup_chrome(self):
@@ -81,7 +93,7 @@ class BrowserManager:
 
     def _setup_firefox(self):
         options = FirefoxOptions()
-        options.set_preference('browser.log.file', '/dev/null')
+        options.set_preference('browser.log.file', os.devnull)
         return webdriver.Firefox(
             service=FirefoxService(GeckoDriverManager().install()),
             options=options

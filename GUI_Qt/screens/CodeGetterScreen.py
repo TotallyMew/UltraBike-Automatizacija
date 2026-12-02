@@ -43,6 +43,7 @@ from qfluentwidgets import (
 
 from Config.Selectors import ProductListSelectors
 from Managers.PimboProductEditor import PimboProductEditor
+from GUI_Qt.screens.BasePimboLookupScreen import apply_results_table_theme
 from GUI_Qt.styles.screen_theme import (
     CARD_SPACING,
     CONTENT_SPACING,
@@ -54,18 +55,13 @@ from GUI_Qt.styles.screen_theme import (
     enforce_transparent_labels,
 )
 from GUI_Qt.styles.theme_config import (
-    COLORS,
-    COMPONENT_COLORS,
-    FONTS,
-    PADDINGS,
-    RADII,
     SIZES,
-    SPACING as THEME_SPACING,
     get_status_text_color,
     get_text_color,
 )
 from GUI_Qt.widgets import enable_table_copy, show_file_saved_bar
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
+from GUI_Qt.widgets.workspace import WorkspaceColumns, card, heading
 
 
 class CodeGetterWorker(QThread):
@@ -248,11 +244,17 @@ class CodeGetterWorker(QThread):
 
 
 class CodeGetterScreen(ResponsiveWidget):
-    def __init__(self, main_window):
+    def __init__(self, main_window, *, embedded: bool = False):
         super().__init__(main_window)
         self.main = main_window
-        self.tr = main_window.i18n.tr
+        self._t = main_window.i18n.tr
+        self._embedded = embedded
+        if embedded:
+            self.setProperty("embeddedWorkspace", True)
         self._worker: CodeGetterWorker | None = None
+        self._title: TitleLabel | None = None
+        self._subtitle: CaptionLabel | None = None
+        self._workspace: WorkspaceColumns | None = None
 
         self._build_ui()
         self.retranslate_ui()
@@ -264,14 +266,19 @@ class CodeGetterScreen(ResponsiveWidget):
         )
         secondary = get_text_color(isDarkTheme(), "secondary")
         for label in (self._subtitle, self._status_label, self._progress_label):
-            label.setStyleSheet(f"color: {secondary}; background: transparent; border: none;")
+            if label is not None:
+                label.setStyleSheet(f"color: {secondary}; background: transparent; border: none;")
         self._update_table_theme()
         enforce_transparent_labels(self)
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(*PAGE_MARGINS)
-        root.setSpacing(PAGE_SPACING)
+        if self._embedded:
+            root.setContentsMargins(0, 0, 0, 0)
+            root.setSpacing(0)
+        else:
+            root.setContentsMargins(*PAGE_MARGINS)
+            root.setSpacing(PAGE_SPACING)
 
         self._scroll = ScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -286,28 +293,6 @@ class CodeGetterScreen(ResponsiveWidget):
 
         apply_screen_theme(self, "CodeGetterScreen", scroll=self._scroll, content=self._container)
 
-        header = QHBoxLayout()
-        header.setSpacing(ICON_TEXT_GAP)
-        icon = IconWidget(FluentIcon.DOCUMENT)
-        icon.setFixedSize(SIZES["icon_lg"], SIZES["icon_lg"])
-        header.addWidget(icon)
-
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        self._title = TitleLabel("")
-        self._subtitle = CaptionLabel("")
-        self._subtitle.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
-        title_col.addWidget(self._title)
-        title_col.addWidget(self._subtitle)
-        header.addLayout(title_col)
-        header.addStretch()
-        self._layout.addLayout(header)
-
-        toolbar_card = CardWidget()
-        toolbar_layout = QGridLayout(toolbar_card)
-        toolbar_layout.setContentsMargins(*TOOLBAR_MARGINS)
-        toolbar_layout.setSpacing(CARD_SPACING)
-
         self._status_label = BodyLabel("")
         self._status_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
 
@@ -318,15 +303,8 @@ class CodeGetterScreen(ResponsiveWidget):
         self._start_btn = PrimaryPushButton(FluentIcon.PLAY, "")
         self._start_btn.clicked.connect(self._on_start_stop)
 
-        toolbar_layout.addWidget(self._status_label, 0, 0, 1, 2)
-        toolbar_layout.addWidget(self._export_btn, 1, 0)
-        toolbar_layout.addWidget(self._start_btn, 1, 1)
-        toolbar_layout.setColumnStretch(0, 1)
-        self._layout.addWidget(toolbar_card)
-
         self._progress_label = CaptionLabel("")
         self._progress_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
-        self._layout.addWidget(self._progress_label)
 
         self._table = QTableWidget(0, 5)
         self._table.horizontalHeader().setStretchLastSection(True)
@@ -342,85 +320,84 @@ class CodeGetterScreen(ResponsiveWidget):
         self._table.verticalHeader().setVisible(False)
         self._table.setMinimumHeight(320)
         enable_table_copy(self._table)
-        self._layout.addWidget(self._table, 1)
+
+        if self._embedded:
+            workspace = WorkspaceColumns()
+            self._workspace = workspace
+            self._layout.addWidget(workspace)
+
+            table_card, table_box = card()
+            table_box.addWidget(self._table)
+            workspace.main_layout.addWidget(table_card)
+            workspace.main_layout.addStretch()
+
+            run_card, run_box = card()
+            run_box.addWidget(heading(self.main, "layout.run"))
+            run_box.addWidget(self._status_label)
+            run_box.addWidget(self._start_btn)
+            run_box.addWidget(self._progress_label)
+            workspace.side_layout.addWidget(run_card)
+
+            output_card, output_box = card()
+            output_box.addWidget(heading(self.main, "layout.output"))
+            output_box.addWidget(self._export_btn)
+            workspace.side_layout.addWidget(output_card)
+            workspace.side_layout.addStretch()
+        else:
+            header = QHBoxLayout()
+            header.setSpacing(ICON_TEXT_GAP)
+            icon = IconWidget(FluentIcon.DOCUMENT)
+            icon.setFixedSize(SIZES["icon_lg"], SIZES["icon_lg"])
+            header.addWidget(icon)
+
+            title_col = QVBoxLayout()
+            title_col.setSpacing(2)
+            self._title = TitleLabel("")
+            self._subtitle = CaptionLabel("")
+            self._subtitle.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+            title_col.addWidget(self._title)
+            title_col.addWidget(self._subtitle)
+            header.addLayout(title_col)
+            header.addStretch()
+            self._layout.addLayout(header)
+
+            toolbar_card = CardWidget()
+            toolbar_layout = QGridLayout(toolbar_card)
+            toolbar_layout.setContentsMargins(*TOOLBAR_MARGINS)
+            toolbar_layout.setSpacing(CARD_SPACING)
+            toolbar_layout.addWidget(self._status_label, 0, 0, 1, 2)
+            toolbar_layout.addWidget(self._export_btn, 1, 0)
+            toolbar_layout.addWidget(self._start_btn, 1, 1)
+            toolbar_layout.setColumnStretch(0, 1)
+            self._layout.addWidget(toolbar_card)
+
+            self._layout.addWidget(self._progress_label)
+            self._layout.addWidget(self._table, 1)
 
         self._update_table_theme()
         enforce_transparent_labels(self)
 
     def _update_table_theme(self):
-        is_dark = isDarkTheme()
-        tc = COMPONENT_COLORS["table"]
-        bg = tc["row_bg_dark"] if is_dark else tc["row_bg_light"]
-        alt_bg = tc["row_alt_bg_dark"] if is_dark else tc["row_alt_bg_light"]
-        border = tc["border_dark"] if is_dark else tc["border_light"]
-        header_bg = tc["header_bg_dark"] if is_dark else tc["header_bg_light"]
-        header_text = tc["header_text_dark"] if is_dark else tc["header_text_light"]
-        text_color = COLORS["text_primary_dark"] if is_dark else COLORS["text_primary_light"]
-
-        from GUI_Qt.styles.theme_config import (
-            get_scrollbar_handle_bg,
-            get_scrollbar_handle_hover_bg,
-            get_selection_bg,
-        )
-
-        self._table.setStyleSheet(f"""
-            QTableWidget {{
-                background-color: {bg};
-                alternate-background-color: {alt_bg};
-                border: 1px solid {border};
-                border-radius: {RADII['md']}px;
-                gridline-color: {border};
-                selection-background-color: {get_selection_bg(is_dark)};
-                color: {text_color};
-            }}
-            QTableWidget::item {{
-                padding: {PADDINGS['table_cell']};
-                color: {text_color};
-                border: none;
-            }}
-            QTableWidget::item:selected {{
-                background-color: {get_selection_bg(is_dark)};
-                color: {text_color};
-            }}
-            QHeaderView::section {{
-                background-color: {header_bg};
-                color: {header_text};
-                padding: {PADDINGS['table_header']};
-                border: none;
-                border-bottom: 1px solid {border};
-                font-weight: 600;
-                font-size: {FONTS['size_body_sm']};
-            }}
-            QScrollBar:vertical {{
-                background: transparent;
-                width: {SIZES['scrollbar_thickness']}px;
-                margin: {THEME_SPACING['xxs']}px {THEME_SPACING['xxs']}px {THEME_SPACING['xxs']}px 0px;
-                border: none;
-            }}
-            QScrollBar::handle:vertical {{
-                background: {get_scrollbar_handle_bg(is_dark)};
-                border-radius: {RADII['sm']}px;
-                min-height: {SIZES['scrollbar_handle_min']}px;
-                margin: 0px {THEME_SPACING['xxs']}px;
-                border: none;
-            }}
-            QScrollBar::handle:vertical:hover {{
-                background: {get_scrollbar_handle_hover_bg(is_dark)};
-            }}
-        """)
+        apply_results_table_theme(self._table)
 
     def retranslate_ui(self):
-        self._title.setText(self.tr("codegetter.title"))
-        self._subtitle.setText(self.tr("codegetter.subtitle"))
-        self._start_btn.setText(self.tr("codegetter.start"))
-        self._export_btn.setText(self.tr("codegetter.export"))
-        self._status_label.setText(self.tr("codegetter.ready"))
+        self._t = self.main.i18n.tr
+        if self._title is not None:
+            self._title.setText(self._t("codegetter.title"))
+        if self._subtitle is not None:
+            self._subtitle.setText(self._t("codegetter.subtitle"))
+        if self._worker and self._worker.isRunning():
+            self._start_btn.setText(self._t("codegetter.stop"))
+        else:
+            self._start_btn.setText(self._t("codegetter.start"))
+        self._export_btn.setText(self._t("codegetter.export"))
+        self._status_label.setText(self._t("codegetter.ready"))
         self._table.setHorizontalHeaderLabels([
-            self.tr("codegetter.col.index"),
-            self.tr("codegetter.col.code"),
-            self.tr("codegetter.col.title"),
-            self.tr("codegetter.col.page"),
-            self.tr("codegetter.col.status"),
+            self._t("codegetter.col.index"),
+            self._t("codegetter.col.code"),
+            self._t("codegetter.col.title"),
+            self._t("codegetter.col.page"),
+            self._t("codegetter.col.status"),
         ])
 
     def _on_start_stop(self):
@@ -432,8 +409,8 @@ class CodeGetterScreen(ResponsiveWidget):
         driver = getattr(self.main, "driver", None)
         if driver is None:
             InfoBar.warning(
-                self.tr("common.error"),
-                self.tr("batchdesc.no_session"),
+                self._t("common.error"),
+                self._t("batchdesc.no_session"),
                 parent=self,
                 position=InfoBarPosition.TOP,
                 duration=3000,
@@ -442,9 +419,9 @@ class CodeGetterScreen(ResponsiveWidget):
 
         self._table.setRowCount(0)
         self._export_btn.setEnabled(False)
-        self._start_btn.setText(self.tr("codegetter.stop"))
+        self._start_btn.setText(self._t("codegetter.stop"))
         self._start_btn.setIcon(FluentIcon.CLOSE)
-        self._status_label.setText(self.tr("codegetter.running"))
+        self._status_label.setText(self._t("codegetter.running"))
 
         self._worker = CodeGetterWorker(driver)
         self._worker.row_found.connect(self._on_row_found)
@@ -474,21 +451,21 @@ class CodeGetterScreen(ResponsiveWidget):
         self._table.scrollToItem(self._table.item(row, 0))
 
     def _on_progress(self, current: int, label: str):
-        self._progress_label.setText(self.tr("codegetter.progress", current=current, label=label))
+        self._progress_label.setText(self._t("codegetter.progress", current=current, label=label))
 
     def _on_done(self, found: int, errors: int):
-        self._start_btn.setText(self.tr("codegetter.start"))
+        self._start_btn.setText(self._t("codegetter.start"))
         self._start_btn.setIcon(FluentIcon.PLAY)
         self._start_btn.setEnabled(True)
         self._export_btn.setEnabled(self._table.rowCount() > 0)
 
         total = found + errors
-        done_text = self.tr("codegetter.done", found=found, errors=errors, total=total)
+        done_text = self._t("codegetter.done", found=found, errors=errors, total=total)
         self._status_label.setText(done_text)
         self._progress_label.setText(done_text)
 
         InfoBar.success(
-            self.tr("codegetter.done_title"),
+            self._t("codegetter.done_title"),
             done_text,
             parent=self,
             position=InfoBarPosition.TOP,
@@ -501,7 +478,7 @@ class CodeGetterScreen(ResponsiveWidget):
 
         path, _ = QFileDialog.getSaveFileName(
             self,
-            self.tr("codegetter.export"),
+            self._t("codegetter.export"),
             f"product_codes_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
             "Excel files (*.xlsx)",
         )
@@ -535,10 +512,10 @@ class CodeGetterScreen(ResponsiveWidget):
             ws.column_dimensions["E"].width = 22
 
             wb.save(path)
-            show_file_saved_bar(self, self.tr("common.success"), self.tr("codegetter.exported"), path)
+            show_file_saved_bar(self, self._t("common.success"), self._t("codegetter.exported"), path)
         except Exception as e:
             InfoBar.error(
-                self.tr("common.error"),
+                self._t("common.error"),
                 str(e),
                 parent=self,
                 position=InfoBarPosition.TOP,

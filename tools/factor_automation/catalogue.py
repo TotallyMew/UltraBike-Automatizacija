@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import sys
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -170,17 +172,53 @@ def geometry_data(content):
     return next((node for node in walk(geometry) if isinstance(node.get("headers"), list) and isinstance(node.get("rows"), list)), None)
 
 
+def _font_candidates(bold: bool = False) -> tuple[str, ...]:
+    """Return cross-platform TrueType font candidates in preference order."""
+    if sys.platform == "win32":
+        windir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        names = ("arialbd.ttf", "segoeuib.ttf", "calibrib.ttf") if bold else ("arial.ttf", "segoeui.ttf", "calibri.ttf")
+        os_paths = tuple(str(windir / name) for name in names)
+    elif sys.platform == "darwin":
+        names = (
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/Library/Fonts/Arial Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ) if bold else (
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        )
+        os_paths = names
+    else:
+        names = (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        ) if bold else (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        )
+        os_paths = names
+    generic = (
+        ("DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Arial Bold.ttf", "DejaVuSans.ttf")
+        if bold
+        else ("DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Arial.ttf")
+    )
+    return (*os_paths, *generic)
+
+
 def render_geometry(geometry, destination, *, model, notes="", diagram=None):
     """Render every published size/row without a scrollable-table crop."""
     from PIL import Image, ImageDraw, ImageFont
     import textwrap
 
     def font(size, bold=False):
-        for path in (f"C:/Windows/Fonts/{'arialbd' if bold else 'arial'}.ttf", "DejaVuSans.ttf"):
+        for candidate in _font_candidates(bold):
             try:
-                return ImageFont.truetype(path, size)
+                return ImageFont.truetype(candidate, size)
             except OSError:
-                pass
+                continue
         return ImageFont.load_default(size=size)
 
     rows = [geometry["headers"], *geometry["rows"]]
@@ -217,9 +255,29 @@ def render_geometry(geometry, destination, *, model, notes="", diagram=None):
 
 class FactorCatalogue:
     def __init__(self, *, session=None, timeout=25):
+        self._owns_session = session is None
         self.session = session or requests.Session()
         self.timeout = timeout
         self._pages = {}
+
+    def close(self):
+        if self._owns_session and self.session is not None:
+            try:
+                self.session.close()
+            finally:
+                self.session = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _get(self, url, *, media=False):
         def allowed(candidate):

@@ -22,7 +22,7 @@ class PimboLoginWorker(QThread):
         self.password = password
         self.browser_choice = browser_choice or "Chrome"
         self.credential_manager = credential_manager
-        self.tr = tr
+        self._t = tr
         self.driver = None
         self._stop_event = threading.Event()
 
@@ -54,7 +54,7 @@ class PimboLoginWorker(QThread):
             if self.is_cancelled():
                 return
             if self.driver is None:
-                self.result.emit(False, self.tr("login.browser_init_failed"), None)
+                self.result.emit(False, self._t("login.browser_init_failed"), None)
                 return
 
             login_handler = LoginHandler(self.driver, self.credential_manager)
@@ -68,9 +68,9 @@ class PimboLoginWorker(QThread):
                 return
             if success:
                 authenticated_driver, self.driver = self.driver, None
-                self.result.emit(True, self.tr("login.ok"), authenticated_driver)
+                self.result.emit(True, self._t("login.ok"), authenticated_driver)
             else:
-                self.result.emit(False, self.tr("login.invalid_credentials"), None)
+                self.result.emit(False, self._t("login.invalid_credentials"), None)
         except Exception as error:
             if not self.is_cancelled():
                 self.result.emit(False, str(error), None)

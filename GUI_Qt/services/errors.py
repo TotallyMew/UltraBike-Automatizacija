@@ -15,6 +15,7 @@ class ErrorPresentationService:
         self.main = main_window
         self.queue = queue.Queue()
         self.timer = None
+        self._modal_active = False
 
     def start(self) -> None:
         ErrorManager.set_prompt_queue(self.queue)
@@ -32,8 +33,12 @@ class ErrorPresentationService:
         self.main._prompt_timer = self.timer
 
     def process(self) -> None:
+        if self._modal_active:
+            return
         try:
             while not self.queue.empty():
+                if self._modal_active:
+                    return
                 request = self.queue.get_nowait()
                 if request and request[0] == "notification":
                     self._notification(*request[1:])
@@ -42,9 +47,17 @@ class ErrorPresentationService:
                 if prompt_type == "retry":
                     self._retry(response_queue)
                 elif prompt_type == "continue":
-                    self._continue(response_queue)
+                    self._modal_active = True
+                    try:
+                        self._continue(response_queue)
+                    finally:
+                        self._modal_active = False
                 elif prompt_type == "exit_or_retry":
-                    self._exit_or_retry(response_queue)
+                    self._modal_active = True
+                    try:
+                        self._exit_or_retry(response_queue)
+                    finally:
+                        self._modal_active = False
                 else:
                     response_queue.put(False)
         except Exception as error:
@@ -94,11 +107,15 @@ class ErrorPresentationService:
         dialog.cancelButton.setText(self.main.i18n.tr("prompt.retry.cancel"))
 
         def finished(result_code):
-            if result_code != QDialog.Accepted:
-                response_queue.put(False)
-                return
-            response_queue.put(input_widget.text().strip() or True)
+            try:
+                if result_code != QDialog.Accepted:
+                    response_queue.put(False)
+                    return
+                response_queue.put(input_widget.text().strip() or True)
+            finally:
+                dialog.deleteLater()
 
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dialog.finished.connect(finished)
         dialog.show()
 

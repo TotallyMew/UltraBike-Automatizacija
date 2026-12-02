@@ -12,7 +12,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 from .catalogue import model_key, normalize_code
-from .photos import _json_assignment
+from .parsing import _json_assignment
 
 MODEL_CODE = re.compile(r"[A-Z][A-Z0-9]{3}TTCC")
 

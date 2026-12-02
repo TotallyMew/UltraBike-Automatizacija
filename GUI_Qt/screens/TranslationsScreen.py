@@ -3,22 +3,20 @@ Translations Screen - Fluent Design System
 Product name translation management with Space Indigo/Lavender Grey color scheme
 """
 
-# Standard library
-from datetime import datetime
-
-# Third-party packages
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QBoxLayout, QGridLayout, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView
 )
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QShortcut
 from qfluentwidgets import (
     CardWidget, PushButton, LineEdit, ComboBox, TransparentToolButton,
     FluentIcon, TitleLabel, StrongBodyLabel, BodyLabel, CaptionLabel,
     InfoBar, InfoBarPosition, isDarkTheme, SearchLineEdit,
     PrimaryPushButton, MessageBox, Dialog, IconWidget, qconfig, ScrollArea
 )
+from Managers.TranslationRepository import TranslationRepository
+from GUI_Qt.components.accessibility import KeyboardNavigationMixin
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
 from GUI_Qt.components.dialogs import DestructiveActionDialog
 from GUI_Qt.widgets import enable_table_copy
@@ -48,8 +46,8 @@ class EditTranslationDialog(MessageBox):
     """Dialog for editing a translation"""
 
     def __init__(self, categories, category, original, translation, parent=None, tr=None):
-        self.tr = tr or (lambda k, **kw: k.format(**kw) if kw else k)
-        super().__init__(self.tr("translations.edit_dialog.title"), "", parent)
+        self._t = tr or (lambda k, **kw: k.format(**kw) if kw else k)
+        super().__init__(self._t("translations.edit_dialog.title"), "", parent)
         self.categories = categories or []
         self.original_category = category
         self.original_text = original
@@ -66,8 +64,8 @@ class EditTranslationDialog(MessageBox):
         layout.setContentsMargins(0, 0, 0, 0)
 
         # Category (editable)
-        category_label = CaptionLabel(self.tr("translations.edit_dialog.category"))
-        category_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        category_label = CaptionLabel(self._t("translations.edit_dialog.category"))
+        category_label.setProperty("tone", "secondary")
         self.category_combo = ComboBox()
         self.category_combo.addItems(self.categories)
         if category:
@@ -76,18 +74,18 @@ class EditTranslationDialog(MessageBox):
                 self.category_combo.setCurrentIndex(idx)
 
         # Base word (editable)
-        base_label = CaptionLabel(self.tr("translations.edit_dialog.base"))
-        base_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        base_label = CaptionLabel(self._t("translations.edit_dialog.base"))
+        base_label.setProperty("tone", "secondary")
         self.base_input = LineEdit()
         self.base_input.setText(original)
-        self.base_input.setPlaceholderText(self.tr("translations.edit_dialog.base.placeholder"))
+        self.base_input.setPlaceholderText(self._t("translations.edit_dialog.base.placeholder"))
 
         # Translation (editable)
-        translation_label = CaptionLabel(self.tr("translations.translation"))
-        translation_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        translation_label = CaptionLabel(self._t("translations.translation"))
+        translation_label.setProperty("tone", "secondary")
         self.translation_input = LineEdit()
         self.translation_input.setText(translation)
-        self.translation_input.setPlaceholderText(self.tr("translations.translation.placeholder"))
+        self.translation_input.setPlaceholderText(self._t("translations.translation.placeholder"))
 
         layout.addWidget(category_label)
         layout.addWidget(self.category_combo)
@@ -101,8 +99,8 @@ class EditTranslationDialog(MessageBox):
         self.textLayout.addWidget(content_widget)
 
         # Update buttons
-        self.yesButton.setText(self.tr("translations.dialog.save"))
-        self.cancelButton.setText(self.tr("translations.dialog.cancel"))
+        self.yesButton.setText(self._t("translations.dialog.save"))
+        self.cancelButton.setText(self._t("translations.dialog.cancel"))
 
     def get_data(self):
         """Get the edited translation data."""
@@ -117,8 +115,8 @@ class AddTranslationDialog(MessageBox):
     """Dialog for adding a new translation"""
 
     def __init__(self, categories, parent=None, tr=None):
-        self.tr = tr or (lambda k, **kw: k.format(**kw) if kw else k)
-        super().__init__(self.tr("translations.add_dialog.title"), "", parent)
+        self._t = tr or (lambda k, **kw: k.format(**kw) if kw else k)
+        super().__init__(self._t("translations.add_dialog.title"), "", parent)
 
         # Clear default content
         self.textLayout.removeWidget(self.contentLabel)
@@ -131,23 +129,23 @@ class AddTranslationDialog(MessageBox):
         layout.setContentsMargins(0, 0, 0, 0)
 
         # Category selector
-        category_label = CaptionLabel(self.tr("translations.add_dialog.category"))
-        category_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        category_label = CaptionLabel(self._t("translations.add_dialog.category"))
+        category_label.setProperty("tone", "secondary")
         self.category_combo = ComboBox()
         self.category_combo.addItems(categories)
-        self.category_combo.setPlaceholderText(self.tr("translations.brand.placeholder"))
+        self.category_combo.setPlaceholderText(self._t("translations.brand.placeholder"))
 
         # Original text
-        original_label = CaptionLabel(self.tr("translations.original"))
-        original_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        original_label = CaptionLabel(self._t("translations.original"))
+        original_label.setProperty("tone", "secondary")
         self.original_input = LineEdit()
-        self.original_input.setPlaceholderText(self.tr("translations.original.placeholder"))
+        self.original_input.setPlaceholderText(self._t("translations.original.placeholder"))
 
         # Translation text
-        translation_label = CaptionLabel(self.tr("translations.translation"))
-        translation_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        translation_label = CaptionLabel(self._t("translations.translation"))
+        translation_label.setProperty("tone", "secondary")
         self.translation_input = LineEdit()
-        self.translation_input.setPlaceholderText(self.tr("translations.translation.placeholder"))
+        self.translation_input.setPlaceholderText(self._t("translations.translation.placeholder"))
 
         layout.addWidget(category_label)
         layout.addWidget(self.category_combo)
@@ -161,8 +159,8 @@ class AddTranslationDialog(MessageBox):
         self.textLayout.addWidget(content_widget)
 
         # Update buttons
-        self.yesButton.setText(self.tr("translations.dialog.add"))
-        self.cancelButton.setText(self.tr("translations.dialog.cancel"))
+        self.yesButton.setText(self._t("translations.dialog.add"))
+        self.cancelButton.setText(self._t("translations.dialog.cancel"))
 
     def get_data(self):
         """Get the translation data"""
@@ -173,27 +171,40 @@ class AddTranslationDialog(MessageBox):
         )
 
 
-class TranslationsScreen(ResponsiveWidget):
+class TranslationsScreen(ResponsiveWidget, KeyboardNavigationMixin):
     """Translations management screen with Fluent Design"""
 
     def __init__(self, main_window, parent=None):
         super().__init__(parent)
         self.main = main_window
+        self.repo = TranslationRepository(main_window.db)
         self._FILTER_ALL = "__all__"
         # Canonical translation categories used by scrapers/translation logic.
         # Legacy values (e.g. brand names like "KROSS") can exist in older DBs;
         # we intentionally hide them from the UI to avoid confusion.
-        self._CATEGORY_UNCATEGORIZED = "Uncategorized"
-        self._ALLOWED_CATEGORIES = ["component", "material", "color", "property"]
+        self._CATEGORY_UNCATEGORIZED = TranslationRepository.DEFAULT_UNCATEGORIZED
+        self._ALLOWED_CATEGORIES = list(TranslationRepository.ALLOWED_CATEGORIES)
         self.current_page = 0
         self.page_size = 20
         self.all_translations = []
         self.filtered_translations = []
         self._init_ui()
+        self.setup_keyboard_shortcuts(cancel_callback=self._on_escape_pressed)
+        for shortcut in self.findChildren(QShortcut):
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._load_translations()
 
         # Connect to theme change signal
         qconfig.themeChangedFinished.connect(self._on_theme_changed)
+
+    def _on_escape_pressed(self):
+        """Clear search text, table selection, and active focus on Escape."""
+        if self.search_input.text():
+            self.search_input.clear()
+        self.table.clearSelection()
+        focused = self.focusWidget()
+        if focused is not None:
+            focused.clearFocus()
 
     def _init_ui(self):
         """Initialize UI with Fluent Design"""
@@ -276,7 +287,7 @@ class TranslationsScreen(ResponsiveWidget):
         # Brand filter - flexible width
         self.brand_label = BodyLabel("")
         brand_label = self.brand_label
-        brand_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        brand_label.setProperty("tone", "secondary")
 
         self.brand_filter = ComboBox()
         self._populate_brand_filter()
@@ -315,6 +326,7 @@ class TranslationsScreen(ResponsiveWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(SIZES['table_row_height'])
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         enable_table_copy(self.table)
@@ -356,7 +368,7 @@ class TranslationsScreen(ResponsiveWidget):
         pagination_layout.setSpacing(CONTENT_SPACING)
 
         self.page_info = BodyLabel("")
-        self.page_info.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self.page_info.setProperty("tone", "secondary")
 
         self.prev_btn = TransparentToolButton(FluentIcon.LEFT_ARROW, self)
         self.prev_btn.clicked.connect(self._prev_page)
@@ -391,9 +403,9 @@ class TranslationsScreen(ResponsiveWidget):
 
         self.brand_filter.blockSignals(True)
         self.brand_filter.clear()
-        self.brand_filter.addItem(tr("common.all"), self._FILTER_ALL)
+        self.brand_filter.addItem(tr("common.all"), userData=self._FILTER_ALL)
         for cat in self._category_options():
-            self.brand_filter.addItem(cat, cat)
+            self.brand_filter.addItem(cat, userData=cat)
         if current is not None:
             idx = self.brand_filter.findData(current)
             if idx >= 0:
@@ -446,10 +458,7 @@ class TranslationsScreen(ResponsiveWidget):
         is_dark = isDarkTheme()
         table_colors = COMPONENT_COLORS['table']
         bg_color = table_colors['row_bg_dark' if is_dark else 'row_bg_light']
-        alt_bg = table_colors['row_alt_bg_dark' if is_dark else 'row_alt_bg_light']
         border_color = table_colors['border_dark' if is_dark else 'border_light']
-        header_bg = table_colors['header_bg_dark' if is_dark else 'header_bg_light']
-        header_text = table_colors['header_text_dark' if is_dark else 'header_text_light']
 
         text_color = COLORS['text_primary_dark'] if is_dark else COLORS['text_primary_light']
 
@@ -472,46 +481,21 @@ class TranslationsScreen(ResponsiveWidget):
             QTableWidget::item:hover {{
                 background-color: {get_subtle_item_hover_bg(is_dark)};
             }}
-            QHeaderView::section {{
-                background-color: {header_bg};
-                color: {header_text};
-                padding: {PADDINGS['table_header']};
-                border: none;
-                border-right: 1px solid {border_color};
-                border-bottom: 2px solid {COLORS['lavender_grey'] if is_dark else rgba_from_hex(COLORS['lavender_grey'], 0.3)};
-                font-weight: 600;
-                font-size: {FONTS['size_body']};
-            }}
-            QHeaderView::section:first {{
-                border-top-left-radius: {RADII['md']}px;
-            }}
-            QHeaderView::section:last {{
-                border-top-right-radius: {RADII['md']}px;
-                border-right: none;
-            }}
         """)
 
     def _load_translations(self):
         """Load all translations from database"""
         try:
-            cursor = self.main.db.conn.cursor()
-
             # Get only canonical categories (plus NULL/legacy Uncategorized).
             # This prevents brand names (e.g. "KROSS") from showing up as a "type".
-            allowed = [*self._ALLOWED_CATEGORIES, self._CATEGORY_UNCATEGORIZED]
-            placeholders = ",".join(["?"] * len(allowed))
-            self.all_translations = cursor.execute(
-                f"""
-                SELECT id,
-                       COALESCE(category, '{self._CATEGORY_UNCATEGORIZED}') AS category,
-                       source_term,
-                       target_term
-                FROM translations
-                WHERE category IS NULL OR category IN ({placeholders})
-                ORDER BY category, source_term
-                """,
-                allowed,
-            ).fetchall()
+            rows = self.repo.list_translations(
+                allowed_categories=[*self._ALLOWED_CATEGORIES, self._CATEGORY_UNCATEGORIZED],
+                uncategorized_label=self._CATEGORY_UNCATEGORIZED,
+            )
+            self.all_translations = [
+                (row["id"], row["category"], row["source_term"], row["target_term"])
+                for row in rows
+            ]
 
             # Update statistics
             count = len(self.all_translations)
@@ -559,7 +543,8 @@ class TranslationsScreen(ResponsiveWidget):
 
     def _render_page(self):
         """Render current page of translations"""
-        # Clear table
+        # Clear table safely without sorting interference
+        self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
 
         # Check if we have any translations
@@ -602,11 +587,13 @@ class TranslationsScreen(ResponsiveWidget):
 
             # Category badge
             brand_item = QTableWidgetItem(category)
+            brand_item.setData(Qt.ItemDataRole.UserRole, tid)
             brand_item.setForeground(QColor(get_accent_colors(isDarkTheme())['base']))
             self.table.setItem(row_idx, 0, brand_item)
 
             # Original text
             original_item = QTableWidgetItem(original)
+            original_item.setData(Qt.ItemDataRole.UserRole, tid)
             self.table.setItem(row_idx, 1, original_item)
 
             # Translation
@@ -622,11 +609,13 @@ class TranslationsScreen(ResponsiveWidget):
             edit_btn = TransparentToolButton(FluentIcon.EDIT, self)
             edit_btn.setFixedSize(SIZES['icon_lg'], SIZES['icon_lg'])
             edit_btn.setToolTip(self.main.i18n.tr("translations.edit.tip"))
+            edit_btn.setAccessibleName(f"Edit {original}")
             edit_btn.clicked.connect(lambda checked, _id=tid: self._edit_translation(_id))
 
             delete_btn = TransparentToolButton(FluentIcon.DELETE, self)
             delete_btn.setFixedSize(SIZES['icon_lg'], SIZES['icon_lg'])
             delete_btn.setToolTip(self.main.i18n.tr("translations.delete.tip"))
+            delete_btn.setAccessibleName(f"Delete {original}")
             delete_btn.clicked.connect(lambda checked, _id=tid, o=original: self._delete_translation(_id, o))
 
             actions_layout.addWidget(edit_btn)
@@ -635,6 +624,8 @@ class TranslationsScreen(ResponsiveWidget):
 
             self.table.setCellWidget(row_idx, 3, actions_widget)
             self.table.setRowHeight(row_idx, SIZES['table_row_height'])
+
+        self.table.setSortingEnabled(True)
 
     def _prev_page(self):
         """Go to previous page"""
@@ -670,15 +661,7 @@ class TranslationsScreen(ResponsiveWidget):
     def _add_translation(self, category, original, translation):
         """Add new translation to database"""
         try:
-            cursor = self.main.db.conn.cursor()
-
-            # Check if already exists
-            existing = cursor.execute(
-                "SELECT 1 FROM translations WHERE source_lang = 'EN' AND target_lang = 'LT' AND source_term = ?",
-                (original,)
-            ).fetchone()
-
-            if existing:
+            if self.repo.exists(original):
                 InfoBar.warning(
                     title=self.main.i18n.tr("translations.exists.title"),
                     content=self.main.i18n.tr("translations.exists.content"),
@@ -687,13 +670,7 @@ class TranslationsScreen(ResponsiveWidget):
                 )
                 return
 
-            # Insert new translation
-            cursor.execute(
-                """INSERT INTO translations (source_lang, target_lang, source_term, target_term, category, created_at)
-                   VALUES ('EN', 'LT', ?, ?, ?, ?)""",
-                (original, translation, category, datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-            )
-            self.main.db.conn.commit()
+            self.repo.add(category, original, translation)
 
             # Reload translations
             self._load_translations()
@@ -716,11 +693,10 @@ class TranslationsScreen(ResponsiveWidget):
     def _edit_translation(self, translation_id: int):
         """Show dialog to edit translation"""
         try:
-            cursor = self.main.db.conn.cursor()
-            row = cursor.execute(
-                "SELECT id, COALESCE(category, 'Uncategorized') AS category, source_term, target_term FROM translations WHERE id = ?",
-                (translation_id,)
-            ).fetchone()
+            row = self.repo.get_by_id(
+                translation_id,
+                uncategorized_label=self._CATEGORY_UNCATEGORIZED,
+            )
             if not row:
                 return
 
@@ -749,12 +725,7 @@ class TranslationsScreen(ResponsiveWidget):
                 return
 
             # Uniqueness is on (source_lang,target_lang,source_term) - guard collisions.
-            existing = cursor.execute(
-                """SELECT 1 FROM translations
-                   WHERE source_lang = 'EN' AND target_lang = 'LT' AND source_term = ? AND id != ?""",
-                (new_base, translation_id),
-            ).fetchone()
-            if existing:
+            if self.repo.exists(new_base, exclude_id=translation_id):
                 InfoBar.warning(
                     title=self.main.i18n.tr("translations.exists.title"),
                     content=self.main.i18n.tr("translations.exists.content"),
@@ -763,11 +734,7 @@ class TranslationsScreen(ResponsiveWidget):
                 )
                 return
 
-            cursor.execute(
-                "UPDATE translations SET category = ?, source_term = ?, target_term = ? WHERE id = ?",
-                (new_category, new_base, new_translation, translation_id),
-            )
-            self.main.db.conn.commit()
+            self.repo.update(translation_id, new_category, new_base, new_translation)
 
             self._load_translations()
 
@@ -798,13 +765,7 @@ class TranslationsScreen(ResponsiveWidget):
 
         if confirmed:
             try:
-                cursor = self.main.db.conn.cursor()
-
-                cursor.execute(
-                    "DELETE FROM translations WHERE id = ?",
-                    (translation_id,)
-                )
-                self.main.db.conn.commit()
+                self.repo.delete(translation_id)
 
                 # Reload translations
                 self._load_translations()

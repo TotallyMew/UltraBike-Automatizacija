@@ -4,7 +4,9 @@ from PySide6.QtWidgets import QBoxLayout, QVBoxLayout, QWidget, QSizePolicy, QTa
 from qfluentwidgets import CardWidget, CaptionLabel, PushButton, StrongBodyLabel, qconfig, isDarkTheme, FlowLayout
 
 from GUI_Qt.styles.screen_theme import CARD_MARGINS
-from GUI_Qt.styles.theme_config import RADII, SPACING, get_accent_colors, get_surface_color, get_text_color
+from GUI_Qt.styles.theme_config import (
+    RADII, SPACING, get_accent_colors, get_section_tab_style, get_surface_color, get_text_color,
+)
 
 
 def clear_layout(layout):
@@ -25,13 +27,30 @@ def card():
 
 
 def connect_signal(signal, receiver, callback):
-    """Disconnect closure slots when their owning widget is destroyed."""
-    signal.connect(callback)
+    """Disconnect slots safely when their owning QObject is destroyed."""
+    import weakref
+
+    receiver_ref = weakref.ref(receiver)
+    bound_self = getattr(callback, "__self__", None)
+    bound_func = getattr(callback, "__func__", None)
+    if bound_self is receiver and bound_func is not None:
+        def _slot(*args):
+            obj = receiver_ref()
+            if obj is not None:
+                bound_func(obj, *args)
+    else:
+        def _slot(*args):
+            if receiver_ref() is not None:
+                callback(*args)
+
+    signal.connect(_slot)
+
     def disconnect(*_args):
         try:
-            signal.disconnect(callback)
-        except (RuntimeError, TypeError):
+            signal.disconnect(_slot)
+        except (RuntimeError, TypeError, SystemError):
             pass
+
     receiver.destroyed.connect(disconnect)
 
 
@@ -215,25 +234,7 @@ def merge_contents(source, destination):
 
 
 def _tab_style():
-    dark = isDarkTheme()
-    accent = get_accent_colors(dark)["base"]
-    text = get_text_color(dark)
-    secondary = get_text_color(dark, "secondary")
-    hover = get_surface_color(dark, "alternate")
-    return f"""
-        QTabWidget::pane {{ border: none; background: transparent; }}
-        QTabBar {{ background: transparent; border: none; }}
-        QTabBar::tab {{
-            background: transparent; color: {secondary};
-            border: none; border-bottom: 2px solid transparent;
-            padding: 12px 16px; margin-right: 4px; font-size: 13px;
-        }}
-        QTabBar::tab:hover {{ background: {hover}; color: {text}; }}
-        QTabBar::tab:selected {{
-            color: {accent}; border-bottom: 2px solid {accent};
-        }}
-        QTabBar::tab:disabled {{ color: {secondary}; }}
-    """
+    return get_section_tab_style(isDarkTheme())
 
 
 class WorkspaceTabs(QTabWidget):
@@ -241,7 +242,7 @@ class WorkspaceTabs(QTabWidget):
         super().__init__(parent)
         self.setDocumentMode(True)
         self._apply_theme()
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
 
     def _apply_theme(self):
         self.setStyleSheet(_tab_style())
@@ -253,7 +254,7 @@ class WorkspaceTabBar(QTabBar):
         self.setDrawBase(False)
         self.setExpanding(False)
         self._apply_theme()
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
 
     def _apply_theme(self):
         self.setStyleSheet(_tab_style())

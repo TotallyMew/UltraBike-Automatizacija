@@ -118,22 +118,15 @@ def enforce_transparent_labels(root: QWidget) -> None:
     """Force all QLabel descendants to paint with transparent backgrounds.
 
     This counters QFluentWidgets (or other code) applying per-widget styles that
-    can result in visible background rectangles behind text.
+    can result in visible background rectangles behind text. Note: never
+    override CheckBox stylesheets here, as that clobbers native Fluent
+    checkbox indicator styling.
     """
 
     try:
-        from qfluentwidgets import CheckBox
-
         # Normalize all QLabel widgets (includes BodyLabel, CaptionLabel, etc.)
         for label in root.findChildren(QLabel):
             _normalize_label_widget(label)
-
-        # Also normalize all CheckBox widgets
-        for checkbox in root.findChildren(CheckBox):
-            try:
-                checkbox.setStyleSheet("QCheckBox { background: transparent; } QCheckBox::indicator { background: transparent; }")
-            except Exception:
-                pass
 
         # Qt may polish a stylesheet on the next event-loop turn and restore
         # WA_StyledBackground. Clear only the paint flags once that deferred

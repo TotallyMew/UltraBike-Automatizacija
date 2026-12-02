@@ -39,7 +39,7 @@ class DropZoneWidget(QWidget):
 
     def __init__(self, tr, parent=None):
         super().__init__(parent)
-        self.tr = tr
+        self._t = tr
         self.title_label = None
         self.subtitle_label = None
         self.setAcceptDrops(True)
@@ -75,9 +75,9 @@ class DropZoneWidget(QWidget):
 
     def retranslate_ui(self):
         if self.title_label is not None:
-            self.title_label.setText(self.tr("batch.drop.title"))
+            self.title_label.setText(self._t("batch.drop.title"))
         if self.subtitle_label is not None:
-            self.subtitle_label.setText(self.tr("batch.drop.subtitle"))
+            self.subtitle_label.setText(self._t("batch.drop.subtitle"))
 
     # -- Drag & drop ---------------------------------------------------------
 

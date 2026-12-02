@@ -61,7 +61,7 @@ def main():
     # Application icon (optional)
     app_icon = None
     try:
-        icon_file = resource_path("might work.ico")
+        icon_file = resource_path("Assets/app.ico")
         if icon_file.exists():
             app_icon = QIcon(str(icon_file))
             if not app_icon.isNull():

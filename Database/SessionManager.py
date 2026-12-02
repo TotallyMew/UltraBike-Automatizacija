@@ -1,4 +1,4 @@
-﻿"""
+"""
 Session Manager - Handles 24h auto-login sessions
 Uses Windows current-user DPAPI protection for session files
 
@@ -16,8 +16,10 @@ import json
 import os
 import platform
 import secrets
+import tempfile
 import traceback
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 # Third-party packages
@@ -74,16 +76,16 @@ class SessionManager:
     SCRYPT_P = 1      # Parallelization
     SCRYPT_LENGTH = 32  # Output key length (256 bits for Fernet)
 
-    def __init__(self, db_manager, logger=None):
+    def __init__(self, db_manager, logger=None, session_file=None):
         self.db = db_manager
         self.logger = logger
-        self.session_file = str(get_default_session_path())
+        self.session_file = str(session_file) if session_file is not None else str(get_default_session_path())
         self.session_duration_hours = 24
 
         # Ensure kdf_params column exists for storing Scrypt parameters
         try:
-            self.db._ensure_column("credentials", "kdf_params", "TEXT")
-            self.db._ensure_column("external_credentials", "kdf_params", "TEXT")
+            self.db._ensure_column("credentials", "kdf_params", "TEXT", commit=True)
+            self.db._ensure_column("external_credentials", "kdf_params", "TEXT", commit=True)
         except Exception:
             pass  # Column might already exist or DB might not be ready yet
 
@@ -219,36 +221,72 @@ class SessionManager:
         finally:
             ctypes.windll.kernel32.LocalFree(clear.pbData)
 
+    def _get_local_fallback_key(self) -> bytes:
+        """Return a per-user random Fernet key for non-Windows environments."""
+        key_path = Path(self.session_file).resolve().parent / ".local_session.key"
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        if key_path.exists():
+            return key_path.read_bytes().strip()
+        key = Fernet.generate_key()
+        fd, tmp_name = tempfile.mkstemp(prefix=".key-", dir=str(key_path.parent))
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(key)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, key_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return key
+
     def _encrypt(self, data: str) -> str:
         """Encrypt session data with Windows DPAPI when available."""
         if os.name == "nt":
             protected = self._dpapi_protect(data.encode("utf-8"))
             return "dpapi:" + base64.b64encode(protected).decode("ascii")
 
-        # Non-Windows development fallback. Existing Windows session files
-        # using this legacy scheme remain readable and migrate on next write.
-        key = self._get_encryption_key()
+        key = self._get_local_fallback_key()
         f = Fernet(key)
-        return f.encrypt(data.encode()).decode()
-    
+        return "local:" + f.encrypt(data.encode("utf-8")).decode("ascii")
+
     def _decrypt(self, encrypted_data: str) -> str:
-        """Decrypt DPAPI sessions, with legacy Fernet compatibility."""
+        """Decrypt DPAPI sessions, with per-user local and legacy Fernet compatibility."""
         try:
-            if str(encrypted_data).startswith("dpapi:"):
+            raw = str(encrypted_data)
+            if raw.startswith("dpapi:"):
                 if os.name != "nt":
                     return None
-                payload = base64.b64decode(str(encrypted_data)[6:], validate=True)
+                payload = base64.b64decode(raw[6:], validate=True)
                 return self._dpapi_unprotect(payload).decode("utf-8")
+            if raw.startswith("local:"):
+                key = self._get_local_fallback_key()
+                return Fernet(key).decrypt(raw[6:].encode("ascii")).decode("utf-8")
             key = self._get_encryption_key()
             f = Fernet(key)
-            return f.decrypt(encrypted_data.encode()).decode()
-        except (ValueError, TypeError, AttributeError) as e:
+            return f.decrypt(raw.encode()).decode()
+        except (ValueError, TypeError, AttributeError):
             # Invalid encrypted data format or key mismatch
             return None
         except Exception as e:
             # Unexpected error during decryption
             self._log(f"Unexpected decryption error: {e}", error=str(e), traceback=traceback.format_exc())
             return None
+
+    def encrypt_secret(self, data: str) -> str:
+        """Public helper for protecting local user-bound secrets (e.g. OAuth refresh tokens)."""
+        return self._encrypt(data)
+
+    def decrypt_secret(self, encrypted_data: str) -> Optional[str]:
+        """Public helper for unprotecting local user-bound secrets."""
+        return self._decrypt(encrypted_data)
     
     def has_master_password(self) -> bool:
         """Check if master password is set in database"""
@@ -290,22 +328,22 @@ class SessionManager:
 
     def set_master_password(self, master_password: str) -> None:
         """Persist a salted, memory-hard password verifier."""
-        cursor = self.db.conn.cursor()
-        self._store_master_password_verifier(master_password, cursor)
-        self.db.conn.commit()
+        with self.db.write_lock:
+            cursor = self.db.conn.cursor()
+            self._store_master_password_verifier(master_password, cursor)
+            self.db.conn.commit()
     
     def store_credentials(self, email: str, password: str, master_password: str):
         """
         Store encrypted credentials in database using Scrypt KDF.
 
-        Security: Uses Scrypt for key derivation (memory-hard, GPU-resistant)
-        Old SHA256-based credentials are automatically re-encrypted with Scrypt
-
-        Args:
-            email: User email
-            password: Admin password to encrypt
-            master_password: Master password for encryption
+        Security: Uses Scrypt for key derivation (memory-hard, GPU-resistant).
+        Refuses to overwrite an existing master password verifier with a
+        mismatched master password so external credentials cannot be locked out.
         """
+        if not master_password:
+            raise ValueError("Master password is required")
+
         # Generate random salt (16 bytes = 128 bits)
         salt = secrets.token_bytes(16)
 
@@ -318,24 +356,30 @@ class SessionManager:
         # Get KDF parameters for storage
         kdf_params_json = json.dumps(self._get_kdf_params())
 
-        # Store in database
-        cursor = self.db.conn.cursor()
-        cursor.execute("""
-            INSERT OR REPLACE INTO credentials
-            (email, encrypted_password, salt, kdf_params, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            email,
-            encrypted_password,
-            base64.b64encode(salt).decode(),  # Store salt as base64
-            kdf_params_json,
-            datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        ))
+        # Store in database atomically under write_lock
+        with self.db.write_lock:
+            has_existing = self.has_master_password()
+            if has_existing and not self.verify_master_password(master_password):
+                raise ValueError("Master password does not match the existing vault")
 
-        # Store a separate salted verifier; never persist a fast unsalted hash.
-        self._store_master_password_verifier(master_password, cursor)
+            with self.db.conn:
+                cursor = self.db.conn.cursor()
+                cursor.execute("""
+                    INSERT OR REPLACE INTO credentials
+                    (email, encrypted_password, salt, kdf_params, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (
+                    email,
+                    encrypted_password,
+                    base64.b64encode(salt).decode(),  # Store salt as base64
+                    kdf_params_json,
+                    datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                ))
 
-        self.db.conn.commit()
+                # Only create the verifier when initializing a vault; never
+                # silently clobber an existing verifier.
+                if not has_existing:
+                    self._store_master_password_verifier(master_password, cursor)
 
     def has_external_credentials(self, service_key: str) -> bool:
         """Check if credentials exist for a given external service."""
@@ -661,7 +705,7 @@ class SessionManager:
             return None, None
 
     def create_session(self, email: str, password: str):
-        """Create 24h session file"""
+        """Create 24h session file atomically."""
         session_data = {
             'email': email,
             'password': password,
@@ -671,9 +715,26 @@ class SessionManager:
         # Encrypt session data
         encrypted_data = self._encrypt(json.dumps(session_data))
         
-        # Write to file
-        with open(self.session_file, 'w') as f:
-            f.write(encrypted_data)
+        # Write atomically so concurrent readers never observe partial files
+        target = Path(self.session_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".session-", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(encrypted_data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     
     def validate_session(self) -> bool:
         """Check if session file exists and is valid"""
@@ -731,6 +792,8 @@ class SessionManager:
             return None, None
     
     def clear_session(self):
-        """Delete session file"""
-        if os.path.exists(self.session_file):
-            os.remove(self.session_file)
+        """Delete session file safely."""
+        try:
+            os.unlink(self.session_file)
+        except FileNotFoundError:
+            pass

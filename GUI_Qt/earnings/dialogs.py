@@ -7,6 +7,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from GUI_Qt.components.dialogs import DestructiveActionDialog
+from GUI_Qt.styles.fluent_compat import show_fluent_warning
+from GUI_Qt.widgets.workspace import connect_signal
+
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 from PySide6.QtCore import (
@@ -48,7 +52,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QProgressBar,
     QSlider,
     QSizePolicy,
@@ -132,9 +135,14 @@ class EarningEntryDialog(QDialog):
         super().__init__(parent)
         self.service = service
         self.entry = entry
+        self.setObjectName("earningEntryDialog")
         self.setWindowTitle("Edit earning" if entry else "Add earning")
-        self.setMinimumWidth(440)
-        layout = QFormLayout(self)
+        self.setMinimumWidth(460)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
+        layout = QFormLayout()
+        layout.setSpacing(10)
         self.sku = LineEdit()
         self.name = LineEdit()
         self.brand = ComboBox()
@@ -149,11 +157,18 @@ class EarningEntryDialog(QDialog):
         layout.addRow("Brand", self.brand)
         layout.addRow("Product type", self.type)
         layout.addRow("Earned at", self.when)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-        layout.addRow(buttons)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        root.addLayout(layout)
+        footer = QHBoxLayout()
+        footer.addStretch()
+        self.cancel_button = PushButton("Cancel")
+        self.save_button = PrimaryPushButton("Save")
+        self.cancel_button.clicked.connect(self.reject)
+        self.save_button.clicked.connect(self._accept)
+        footer.addWidget(self.cancel_button)
+        footer.addWidget(self.save_button)
+        root.addLayout(footer)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
+        self._apply_theme()
         if entry:
             self.sku.setText(entry["sku"])
             self.name.setText(entry.get("product_name") or "")
@@ -165,6 +180,10 @@ class EarningEntryDialog(QDialog):
             self.when.setDateTime(parsed)
 
     def _apply_theme(self):
+        dark = isDarkTheme()
+        self.setStyleSheet(get_form_dialog_style(dark, "earningEntryDialog"))
+        self.cancel_button.setStyleSheet(get_dialog_button_style(dark, primary=False))
+        self.save_button.setStyleSheet(get_dialog_button_style(dark, primary=True))
         apply_earnings_datetime_theme(self.when)
 
     def _populate_brands(self):
@@ -175,7 +194,7 @@ class EarningEntryDialog(QDialog):
 
     def _accept(self):
         if not self.sku.text().strip():
-            QMessageBox.warning(self, "Missing SKU", "SKU is required.")
+            show_fluent_warning(self, "Missing SKU", "SKU is required.")
             return
         self.accept()
 
@@ -330,7 +349,7 @@ class BulkEarningEditDialog(QDialog):
         ):
             toggle.toggled.connect(control.setEnabled)
             toggle.toggled.connect(self._update_save_state)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
         self.adjustSize()
         self.setFixedSize(560, self.sizeHint().height())
@@ -520,7 +539,7 @@ class GoalDialog(QDialog):
         self.setTabOrder(self.image_choose, self.image_remove)
         self.setTabOrder(self.image_remove, self.cancel_button)
         self.setTabOrder(self.cancel_button, self.save_button)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
         self.adjustSize()
         self.setFixedSize(440, self.sizeHint().height())
@@ -538,7 +557,7 @@ class GoalDialog(QDialog):
         reader.setAutoTransform(True)
         image = reader.read()
         if image.isNull():
-            QMessageBox.warning(self, "Could not use picture", "Choose a valid image file.")
+            show_fluent_warning(self, "Could not use picture", "Choose a valid image file.")
             return
         if image.width() > 1280 or image.height() > 1280:
             image = image.scaled(
@@ -557,7 +576,7 @@ class GoalDialog(QDialog):
         buffer.close()
         data = bytes(encoded)
         if not saved or not data or len(data) > EarningsManager.GOAL_IMAGE_MAX_BYTES:
-            QMessageBox.warning(
+            show_fluent_warning(
                 self,
                 "Could not use picture",
                 "The selected picture could not be prepared or is too large.",
@@ -712,7 +731,7 @@ class GoalAdjustmentDialog(QDialog):
         footer.addWidget(self.save_button)
         layout.addLayout(footer)
 
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self.amount.valueChanged.connect(self._update_amount_hint)
         self._update_mode_ui()
         self._apply_theme()
@@ -810,9 +829,9 @@ class QuestPickerDialog(QDialog):
     def __init__(self, service: EarningsManager, parent=None, translate=None):
         super().__init__(parent)
         self.service = service
-        self.tr = translate or (lambda key, **kwargs: key.format(**kwargs))
+        self._t = translate or (lambda key, **kwargs: key.format(**kwargs))
         self._selected_kind: str | None = None
-        self.setWindowTitle(self.tr("earnings.quest.choose.title"))
+        self.setWindowTitle(self._t("earnings.quest.choose.title"))
         self.setObjectName("earningsQuestPickerDialog")
         self.setModal(True)
         self.setFixedWidth(590)
@@ -820,8 +839,8 @@ class QuestPickerDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(SPACING["xl"], SPACING["xl"], SPACING["xl"], SPACING["xl"])
         layout.setSpacing(SPACING["md"])
-        title = TitleLabel(self.tr("earnings.quest.choose.title"))
-        intro = CaptionLabel(self.tr("earnings.quest.choose.body"))
+        title = TitleLabel(self._t("earnings.quest.choose.title"))
+        intro = CaptionLabel(self._t("earnings.quest.choose.body"))
         intro.setWordWrap(True)
         layout.addWidget(title)
         layout.addWidget(intro)
@@ -831,18 +850,18 @@ class QuestPickerDialog(QDialog):
         rows = (
             (
                 QuestKind.SKU.value,
-                self.tr("earnings.quest.sku.title"),
-                self.tr("earnings.quest.sku.description"),
+                self._t("earnings.quest.sku.title"),
+                self._t("earnings.quest.sku.description"),
             ),
             (
                 QuestKind.EARNINGS.value,
-                self.tr("earnings.quest.earnings.title"),
-                self.tr("earnings.quest.earnings.description"),
+                self._t("earnings.quest.earnings.title"),
+                self._t("earnings.quest.earnings.description"),
             ),
             (
                 QuestKind.FOCUS.value,
-                self.tr("earnings.quest.focus.title"),
-                self.tr("earnings.quest.focus.description"),
+                self._t("earnings.quest.focus.title"),
+                self._t("earnings.quest.focus.description"),
             ),
         )
         for kind, heading, description in rows:
@@ -869,7 +888,7 @@ class QuestPickerDialog(QDialog):
             control.setFixedHeight(SIZES["input_height"])
             control.setMinimumWidth(170)
             control.setAccessibleName(heading)
-            choose = PrimaryPushButton(self.tr("earnings.quest.choose.action"))
+            choose = PrimaryPushButton(self._t("earnings.quest.choose.action"))
             choose.setFixedHeight(SIZES["button_height"])
             choose.clicked.connect(lambda _=False, selected=kind: self._choose(selected))
             controls.addWidget(control)
@@ -881,15 +900,15 @@ class QuestPickerDialog(QDialog):
 
         footer = QHBoxLayout()
         footer.setSpacing(SPACING["sm"])
-        self.no_quest_button = PushButton(self.tr("earnings.quest.none.action"))
-        self.cancel_button = PushButton(self.tr("earnings.common.cancel"))
+        self.no_quest_button = PushButton(self._t("earnings.quest.none.action"))
+        self.cancel_button = PushButton(self._t("earnings.common.cancel"))
         self.no_quest_button.clicked.connect(self._choose_no_quest)
         self.cancel_button.clicked.connect(self.reject)
         footer.addWidget(self.no_quest_button)
         footer.addStretch(1)
         footer.addWidget(self.cancel_button)
         layout.addLayout(footer)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
 
     def _choose(self, kind: str) -> None:
@@ -925,9 +944,9 @@ class SessionRecapDialog(QDialog):
     def __init__(self, recap: dict[str, Any], parent=None, translate=None):
         super().__init__(parent)
         self.recap = recap
-        self.tr = translate or (lambda key, **kwargs: key.format(**kwargs))
+        self._t = translate or (lambda key, **kwargs: key.format(**kwargs))
         self.start_another = False
-        self.setWindowTitle(self.tr("earnings.recap.title"))
+        self.setWindowTitle(self._t("earnings.recap.title"))
         self.setObjectName("earningsSessionRecapDialog")
         self.setModal(True)
         self.setFixedWidth(610)
@@ -936,8 +955,8 @@ class SessionRecapDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(SPACING["xl"], SPACING["xl"], SPACING["xl"], SPACING["xl"])
         layout.setSpacing(SPACING["md"])
-        title = TitleLabel(self.tr("earnings.recap.title"))
-        subtitle = CaptionLabel(self.tr("earnings.recap.subtitle"))
+        title = TitleLabel(self._t("earnings.recap.title"))
+        subtitle = CaptionLabel(self._t("earnings.recap.subtitle"))
         subtitle.setWordWrap(True)
         layout.addWidget(title)
         layout.addWidget(subtitle)
@@ -950,11 +969,11 @@ class SessionRecapDialog(QDialog):
         grid.setHorizontalSpacing(SPACING["lg"])
         grid.setVerticalSpacing(SPACING["md"])
         values = (
-            (self.tr("earnings.recap.time"), duration(session["elapsed_seconds"])),
-            (self.tr("earnings.recap.skus"), f"{session['product_count']:,}"),
-            (self.tr("earnings.recap.earnings"), money(session["earned_cents"])),
+            (self._t("earnings.recap.time"), duration(session["elapsed_seconds"])),
+            (self._t("earnings.recap.skus"), f"{session['product_count']:,}"),
+            (self._t("earnings.recap.earnings"), money(session["earned_cents"])),
             (
-                self.tr("earnings.recap.hourly"),
+                self._t("earnings.recap.hourly"),
                 money(session["hourly_cents"]) if session["hourly_cents"] is not None else "—",
             ),
         )
@@ -968,11 +987,11 @@ class SessionRecapDialog(QDialog):
 
         quest = recap.get("quest")
         if quest is None:
-            quest_text = self.tr("earnings.recap.quest.none")
+            quest_text = self._t("earnings.recap.quest.none")
         elif quest["complete"]:
-            quest_text = self.tr("earnings.recap.quest.complete")
+            quest_text = self._t("earnings.recap.quest.complete")
         else:
-            quest_text = self.tr(
+            quest_text = self._t(
                 "earnings.recap.quest.progress", percent=int(round(quest["percent"]))
             )
         self.quest_result = BodyLabel(quest_text)
@@ -981,7 +1000,7 @@ class SessionRecapDialog(QDialog):
 
         contribution = recap.get("goal_contribution")
         if contribution is not None:
-            goal_text = self.tr(
+            goal_text = self._t(
                 "earnings.recap.goal_contribution",
                 amount=money(contribution["contribution_cents"]),
             )
@@ -997,12 +1016,12 @@ class SessionRecapDialog(QDialog):
             record_layout = QVBoxLayout(records)
             record_layout.setContentsMargins(SPACING["md"], SPACING["md"], SPACING["md"], SPACING["md"])
             record_layout.setSpacing(SPACING["sm"])
-            record_layout.addWidget(StrongBodyLabel(self.tr("earnings.recap.records.title")))
+            record_layout.addWidget(StrongBodyLabel(self._t("earnings.recap.records.title")))
             for record in callouts:
                 value = record["value"]
                 rendered = f"{int(value):,}" if record["key"] == "products" else money(value)
                 key = f"earnings.recap.records.{record['key']}.{record['status']}"
-                label = BodyLabel(self.tr(key, value=rendered))
+                label = BodyLabel(self._t(key, value=rendered))
                 label.setWordWrap(True)
                 record_layout.addWidget(label)
             layout.addWidget(records)
@@ -1010,14 +1029,14 @@ class SessionRecapDialog(QDialog):
         footer = QHBoxLayout()
         footer.setSpacing(SPACING["sm"])
         footer.addStretch(1)
-        another = PushButton(self.tr("earnings.recap.start_another"))
-        done = PrimaryPushButton(self.tr("earnings.recap.done"))
+        another = PushButton(self._t("earnings.recap.start_another"))
+        done = PrimaryPushButton(self._t("earnings.recap.done"))
         another.clicked.connect(self._start_another)
         done.clicked.connect(self.accept)
         footer.addWidget(another)
         footer.addWidget(done)
         layout.addLayout(footer)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
 
     def _start_another(self) -> None:
@@ -1036,7 +1055,7 @@ class EarningsSettingsDialog(QDialog):
     def __init__(self, service: EarningsManager, parent=None, translate=None):
         super().__init__(parent)
         self.service = service
-        self.tr = translate or (lambda key, **kwargs: key.format(**kwargs))
+        self._t = translate or (lambda key, **kwargs: key.format(**kwargs))
         self.setWindowTitle("Earnings settings")
         self.setObjectName("earningsSettingsDialog")
         self.setModal(True)
@@ -1121,31 +1140,31 @@ class EarningsSettingsDialog(QDialog):
         layout.addWidget(schedule_section)
 
         feedback_section, feedback_layout = self._section(
-            self.tr("earnings.settings.feedback.title"),
-            self.tr("earnings.settings.feedback.description"),
+            self._t("earnings.settings.feedback.title"),
+            self._t("earnings.settings.feedback.description"),
         )
         feedback_row = QHBoxLayout()
         feedback_row.setContentsMargins(0, 0, 0, 0)
         feedback_row.setSpacing(SPACING["lg"])
         engagement = service.engagement_settings()
         self.celebration_animations = CheckBox(
-            self.tr("earnings.settings.feedback.animations")
+            self._t("earnings.settings.feedback.animations")
         )
         self.celebration_sound = CheckBox(
-            self.tr("earnings.settings.feedback.sound")
+            self._t("earnings.settings.feedback.sound")
         )
         self.celebration_animations.setChecked(engagement["animations_enabled"])
         self.celebration_sound.setChecked(engagement["sound_enabled"])
         self.celebration_animations.setAccessibleName(
-            self.tr("earnings.settings.feedback.animations")
+            self._t("earnings.settings.feedback.animations")
         )
         self.celebration_sound.setAccessibleName(
-            self.tr("earnings.settings.feedback.sound")
+            self._t("earnings.settings.feedback.sound")
         )
         feedback_row.addWidget(self.celebration_animations)
         feedback_row.addWidget(self.celebration_sound)
         self.sound_volume_title = CaptionLabel(
-            self.tr("earnings.settings.feedback.volume")
+            self._t("earnings.settings.feedback.volume")
         )
         self.sound_volume = QSlider(Qt.Orientation.Horizontal)
         self.sound_volume.setRange(0, 100)
@@ -1153,7 +1172,7 @@ class EarningsSettingsDialog(QDialog):
         self.sound_volume.setPageStep(10)
         self.sound_volume.setValue(service.celebration_sound_volume())
         self.sound_volume.setAccessibleName(
-            self.tr("earnings.settings.feedback.volume")
+            self._t("earnings.settings.feedback.volume")
         )
         self.sound_volume_value = CaptionLabel("")
         self.sound_volume_value.setMinimumWidth(44)
@@ -1161,7 +1180,7 @@ class EarningsSettingsDialog(QDialog):
 
         def _update_volume(value: int) -> None:
             self.sound_volume_value.setText(
-                self.tr("earnings.settings.feedback.volume.value", value=int(value))
+                self._t("earnings.settings.feedback.volume.value", value=int(value))
             )
 
         self.sound_volume.valueChanged.connect(_update_volume)
@@ -1202,7 +1221,7 @@ class EarningsSettingsDialog(QDialog):
         controls = self._settings_controls + [self.cancel_button, self.save_button]
         for current, following in zip(controls, controls[1:]):
             self.setTabOrder(current, following)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
         self.adjustSize()
         self.setFixedSize(680, min(640, self.sizeHint().height()))
@@ -1336,7 +1355,7 @@ class BrandNameDialog(QDialog):
         layout.addLayout(footer)
         self.setTabOrder(self.name_input, self.cancel_button)
         self.setTabOrder(self.cancel_button, self.save_button)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
         self.adjustSize()
         self.setFixedSize(420, self.sizeHint().height())
@@ -1452,7 +1471,7 @@ class BrandManagerDialog(QDialog):
         self.setTabOrder(self.table, self.rename_button)
         self.setTabOrder(self.rename_button, self.archive_button)
         self.setTabOrder(self.archive_button, self.close_button)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
         self._reload()
 
@@ -1504,7 +1523,7 @@ class BrandManagerDialog(QDialog):
             self.new_name.clear()
             self._reload()
         except Exception as error:
-            QMessageBox.warning(self, "Could not add brand", str(error))
+            show_fluent_warning(self, "Could not add brand", str(error))
 
     def _rename(self, *_args):
         row = self._selected()
@@ -1516,24 +1535,35 @@ class BrandManagerDialog(QDialog):
                 self.service.rename_brand(row["id"], dialog.value())
                 self._reload()
             except Exception as error:
-                QMessageBox.warning(self, "Could not rename brand", str(error))
+                show_fluent_warning(self, "Could not rename brand", str(error))
+
+    def _tr_cancel(self, key: str, **_kwargs) -> str:
+        parent = self.parent()
+        main = getattr(parent, "main", None)
+        i18n = getattr(main, "i18n", None)
+        if i18n is not None and hasattr(i18n, "tr"):
+            value = i18n.tr(key)
+            if value != key:
+                return value
+        return "Cancel" if key == "confirm.cancel" else key
 
     def _archive(self):
         row = self._selected()
         if not row or row["is_builtin"] or not row["is_active"]:
             return
-        confirm = MessageBox(
-            "Archive brand?",
-            f"{row['name']} will no longer be available for new earnings. Existing history is preserved.",
-            self,
+        confirm = DestructiveActionDialog(
+            title="Archive brand?",
+            message=f"{row['name']} will no longer be available for new earnings. Existing history is preserved.",
+            action_text="Archive",
+            parent=self,
+            tr_func=self._tr_cancel,
         )
-        confirm.yesButton.setText("Archive")
         if confirm.exec():
             try:
                 self.service.archive_brand(row["id"])
                 self._reload()
             except Exception as error:
-                QMessageBox.warning(self, "Could not archive brand", str(error))
+                show_fluent_warning(self, "Could not archive brand", str(error))
 
     def _apply_row_theme(self):
         dark = isDarkTheme()
@@ -1567,9 +1597,12 @@ class UploadEarningsDialog(QDialog):
         super().__init__(parent)
         self.service = service
         self.items = [item for item in items if not item.get("processing_history_id") or not service.is_processing_imported(item["processing_history_id"])]
+        self.setObjectName("uploadEarningsDialog")
         self.setWindowTitle("Add saved products to earnings")
-        self.resize(880, 420)
+        self.resize(880, 440)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
         label = BodyLabel("Review the saved products to count as earnings. Uncheck any test or unpaid item.")
         label.setWordWrap(True)
         layout.addWidget(label)
@@ -1579,7 +1612,7 @@ class UploadEarningsDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         brands = service.list_brands()
         for row, item in enumerate(self.items):
-            include = QCheckBox()
+            include = CheckBox()
             include.setChecked(True)
             self.table.setCellWidget(row, 0, include)
             sku = LineEdit()
@@ -1604,11 +1637,25 @@ class UploadEarningsDialog(QDialog):
             index = ptype.findData(item.get("product_type", ProductType.BICYCLE.value))
             ptype.setCurrentIndex(max(0, index))
             self.table.setCellWidget(row, 4, ptype)
-        layout.addWidget(self.table)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(self.table, 1)
+        footer = QHBoxLayout()
+        footer.addStretch()
+        self.cancel_button = PushButton("Cancel")
+        self.save_button = PrimaryPushButton("Save")
+        self.cancel_button.clicked.connect(self.reject)
+        self.save_button.clicked.connect(self.accept)
+        footer.addWidget(self.cancel_button)
+        footer.addWidget(self.save_button)
+        layout.addLayout(footer)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
+        self._apply_theme()
+
+    def _apply_theme(self):
+        dark = isDarkTheme()
+        self.setStyleSheet(get_form_dialog_style(dark, "uploadEarningsDialog"))
+        self.table.setStyleSheet(get_dialog_table_style(dark))
+        self.cancel_button.setStyleSheet(get_dialog_button_style(dark, primary=False))
+        self.save_button.setStyleSheet(get_dialog_button_style(dark, primary=True))
 
     def save_entries(self) -> int:
         count = 0

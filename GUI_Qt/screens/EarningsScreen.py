@@ -7,9 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill
-from PySide6.QtCore import QDate, QEvent, QPoint, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QDate, QEvent, QPoint, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPixmap, QTextCharFormat
 from PySide6.QtMultimedia import QSoundEffect
 from PySide6.QtWidgets import (
@@ -30,7 +28,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLayout,
-    QMessageBox,
     QProgressBar,
     QSizePolicy,
     QSpinBox,
@@ -69,7 +66,9 @@ from qfluentwidgets import (
     qconfig,
 )
 
-from GUI_Qt.styles.screen_theme import apply_screen_theme, enforce_transparent_labels
+from GUI_Qt.components.dialogs import DestructiveActionDialog
+from GUI_Qt.styles.fluent_compat import show_fluent_warning
+from GUI_Qt.styles.screen_theme import CARD_MARGINS, apply_screen_theme, enforce_transparent_labels
 from GUI_Qt.styles.theme_config import (
     COLORS,
     COMPONENT_COLORS,
@@ -78,6 +77,8 @@ from GUI_Qt.styles.theme_config import (
     RADII,
     SIZES,
     SPACING,
+    get_danger_tint,
+    get_quest_palette,
     get_dialog_button_style,
     get_dialog_danger_button_style,
     get_dialog_section_style,
@@ -122,7 +123,72 @@ from GUI_Qt.earnings.dialogs import (
     QuestPickerDialog, SessionRecapDialog, UploadEarningsDialog,
 )
 from GUI_Qt.earnings.bulk_add import BulkEarningAddDialog
+from GUI_Qt.earnings.panels import (
+    build_activity_block,
+    build_analytics_panels,
+    build_entry_panel,
+    build_goal_panel,
+    build_goal_quest_panel,
+    build_history_panel,
+    build_metrics_strip,
+    build_performance_panel,
+    build_projection_panel,
+    build_recent_card,
+    build_timer_panel,
+    build_trend_panel,
+    make_surface,
+)
+from GUI_Qt.earnings.theme import apply_earnings_goal_theme, apply_earnings_theme
+from GUI_Qt.widgets.workspace import (
+    Disclosure,
+    WorkspaceColumns,
+    bind_text,
+    card as workspace_card,
+    connect_signal,
+    heading,
+)
+from Utilities.EarningsExporter import export_earnings_workbook
 from Utilities.ResourcePaths import resource_path
+
+
+class _EarningsExportWorker(QThread):
+    """Build and write the earnings Excel workbook off the GUI thread."""
+
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        service: EarningsManager,
+        path: str,
+        entries: list[dict[str, Any]] | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._service = service
+        self._path = path
+        self._entries = list(entries) if entries is not None else None
+
+    def run(self) -> None:
+        try:
+            entries = (
+                self._entries
+                if self._entries is not None
+                else self._service.list_entries()
+            )
+            sessions = self._service.list_sessions()
+            goals = self._service.list_goals()
+            summary = self._service.summary()
+            projections = self._service.income_projections(
+                effective_hourly_cents=summary["effective_hourly_cents"]
+            )
+            export_earnings_workbook(
+                self._path, entries, sessions, goals, summary, projections
+            )
+            self.succeeded.emit(self._path)
+        except Exception as error:
+            self.failed.emit(str(error))
+
 
 class EarningsScreen(ResponsiveWidget):
     def __init__(self, main_window, parent=None):
@@ -139,6 +205,8 @@ class EarningsScreen(ResponsiveWidget):
         self._quest_observed_checkpoints = 0
         self._quest_observed_complete = False
         self._quest_observed_bonus_complete = False
+        self._date_manually_edited = False
+        self._export_worker: _EarningsExportWorker | None = None
         self._init_ui()
         self._success_sound = QSoundEffect(self)
         self._success_sound.setSource(
@@ -146,11 +214,35 @@ class EarningsScreen(ResponsiveWidget):
         )
         self._success_sound.setVolume(self.service.celebration_sound_volume() / 100.0)
         self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(500)
         self._tick_timer.timeout.connect(self._timer_tick)
-        self._tick_timer.start(500)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
+        if hasattr(self.main.i18n, "languageChanged"):
+            connect_signal(self.main.i18n.languageChanged, self, self._refresh_recent)
         self.refresh_all()
         self.retranslate_ui()
+
+    def _sync_tick_timer(self, active: bool | None = None) -> None:
+        if active is None:
+            try:
+                snapshot = self.service.timer_snapshot()
+                active = snapshot is not None and snapshot.status == "running"
+            except Exception:
+                active = False
+        if active and self.isVisible():
+            if not self._tick_timer.isActive():
+                self._tick_timer.start()
+        elif self._tick_timer.isActive():
+            self._tick_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._timer_tick()
+
+    def hideEvent(self, event):
+        if self._tick_timer.isActive():
+            self._tick_timer.stop()
+        super().hideEvent(event)
 
     def _init_ui(self):
         root = QVBoxLayout(self)
@@ -161,8 +253,8 @@ class EarningsScreen(ResponsiveWidget):
         self.content = QWidget()
         self.scroll.setWidget(self.content)
         layout = QVBoxLayout(self.content)
-        layout.setContentsMargins(24, 20, 28, 28)
-        layout.setSpacing(10)
+        layout.setContentsMargins(32, 24, 32, 24)
+        layout.setSpacing(16)
 
         self.header_layout = QGridLayout()
         self.header_layout.setHorizontalSpacing(8)
@@ -211,73 +303,37 @@ class EarningsScreen(ResponsiveWidget):
         self.section_tabs.addTab("History")
         layout.addWidget(self.section_tabs)
 
+        # A single set of live headline metrics stays visible across all three tabs.
+        layout.addLayout(build_metrics_strip(self))
+
         self.logging_page = QWidget()
         self.logging_page.setObjectName("earningsLoggingPage")
         logging_layout = QVBoxLayout(self.logging_page)
         logging_layout.setContentsMargins(0, 0, 0, 0)
         logging_layout.setSpacing(10)
 
-        self.metrics_layout = QGridLayout()
-        self.metrics_layout.setSpacing(8)
-        self.metric_today = MetricCard("Today")
-        self.metric_week = MetricCard("This week")
-        self.metric_all = MetricCard("All time")
-        self.metric_rate = MetricCard("Effective hourly rate")
-        self.metric_cards = (self.metric_today, self.metric_week, self.metric_all, self.metric_rate)
-        self._arrange_metrics(compact=False)
-        logging_layout.addLayout(self.metrics_layout)
-
-        self.goal_quest_panel = self._goal_quest_card()
-        logging_layout.addWidget(self.goal_quest_panel)
-
-        self.live_tools_layout = QGridLayout()
-        self.live_tools_layout.setSpacing(10)
+        self._log_workspace = WorkspaceColumns(sidebar_width=360)
+        logging_layout.addWidget(self._log_workspace)
         self.entry_panel = self._entry_card()
+        self._log_workspace.main_layout.addWidget(self.entry_panel)
+        self._log_workspace.main_layout.addWidget(self._recent_card())
+        self._log_workspace.main_layout.addStretch()
+
         self.timer_panel = self._timer_card()
-        self._arrange_live_tools(compact=False)
-        logging_layout.addLayout(self.live_tools_layout)
-        logging_layout.addStretch()
+        self.goal_quest_panel = self._goal_quest_card()
+        self._log_workspace.side_layout.addWidget(self.timer_panel)
+        self._log_workspace.side_layout.addWidget(self.goal_quest_panel)
+        self._log_workspace.side_layout.addStretch()
         layout.addWidget(self.logging_page)
 
-        self.analytics_page = QWidget()
-        self.analytics_page.setObjectName("earningsAnalyticsPage")
-        analytics_layout = QVBoxLayout(self.analytics_page)
-        analytics_layout.setContentsMargins(0, 0, 0, 0)
-        analytics_layout.setSpacing(10)
-
-        self.analytics_metrics_layout = QGridLayout()
-        self.analytics_metrics_layout.setSpacing(8)
-        self.analytics_total = MetricCard("Total earnings")
-        self.analytics_products = MetricCard("Products")
-        self.analytics_hours = MetricCard("Tracked hours")
-        self.analytics_rate = MetricCard("Effective hourly rate")
-        self.analytics_metric_cards = (
-            self.analytics_total,
-            self.analytics_products,
-            self.analytics_hours,
-            self.analytics_rate,
-        )
-        self._arrange_analytics_metrics(compact=False)
-        analytics_layout.addLayout(self.analytics_metrics_layout)
-        self.projection_panel = self._projection_card()
-        analytics_layout.addWidget(self.projection_panel)
-        analytics_layout.addWidget(self._analytics_card())
-
-        self.analytics_config_layout = QGridLayout()
-        self.analytics_config_layout.setSpacing(10)
-        self.goal_panel = self._goal_card()
-        self.performance_panel = self._performance_card()
-        self._arrange_analytics_config(compact=False)
-        analytics_layout.addLayout(self.analytics_config_layout)
-        analytics_layout.addStretch()
-        self.analytics_page.hide()
-        layout.addWidget(self.analytics_page)
+        layout.addWidget(build_analytics_panels(self))
 
         self.history_page = QWidget()
         self.history_page.setObjectName("earningsHistoryPage")
         history_layout = QVBoxLayout(self.history_page)
         history_layout.setContentsMargins(0, 0, 0, 0)
         history_layout.setSpacing(8)
+        history_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.history_panel = self._history_card()
         history_layout.addWidget(self.history_panel, 1)
         self.history_page.hide()
@@ -288,16 +344,44 @@ class EarningsScreen(ResponsiveWidget):
         )
         self.section_tabs.setCurrentIndex(0)
         QTimer.singleShot(0, self.sku_input.setFocus)
-        from GUI_Qt.layouts.earnings import arrange_earnings
-        arrange_earnings(self)
         self._apply_theme()
+        self._refresh_recent()
+
+    def _recent_card(self) -> QWidget:
+        return build_recent_card(self)
+
+    def _refresh_recent(self, *_args) -> None:
+        if not hasattr(self, "recent_table"):
+            return
+        rows = self.service.list_entries()[:5]
+        table = self.recent_table
+        table.setRowCount(len(rows))
+        for row, entry in enumerate(rows):
+            values = (
+                local_datetime(entry["earned_at"]),
+                entry["sku"],
+                entry.get("brand_name") or "",
+                money(entry["payout_cents"]),
+            )
+            for column, value in enumerate(values):
+                table.setItem(row, column, QTableWidgetItem(str(value)))
+        table.setHorizontalHeaderLabels(
+            [
+                self.main.i18n.tr(key)
+                for key in (
+                    "layout.recent.time",
+                    "layout.recent.sku",
+                    "layout.recent.brand",
+                    "layout.recent.earning",
+                )
+            ]
+        )
+        if hasattr(self, "recent_stack"):
+            self.recent_stack.set_empty(not rows)
 
     @staticmethod
     def _surface() -> QWidget:
-        surface = QWidget()
-        surface.setObjectName("earningsSurface")
-        surface.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        return surface
+        return make_surface()
 
     def _switch_section(self, route_key: str) -> None:
         if route_key not in self.section_keys:
@@ -332,36 +416,19 @@ class EarningsScreen(ResponsiveWidget):
 
     def _arrange_analytics_metrics(self, *, compact: bool) -> None:
         self._clear_grid(self.analytics_metrics_layout)
-        columns = 2 if compact else 4
+        columns = max(1, min(len(self.analytics_metric_cards), 2 if compact else 4))
         for index, card in enumerate(self.analytics_metric_cards):
             self.analytics_metrics_layout.addWidget(card, index // columns, index % columns)
         for column in range(4):
             self.analytics_metrics_layout.setColumnStretch(column, 1 if column < columns else 0)
 
-    def _arrange_projection_metrics(self, *, compact: bool) -> None:
-        if hasattr(self, "_analytics_workspace"):
-            compact = True
+    def _arrange_projection_metrics(self, *, compact: bool = True) -> None:
         self._clear_grid(self.projection_metrics_layout)
-        columns = 2 if compact else 4
+        columns = 2
         for index, metric in enumerate(self.projection_metrics):
             self.projection_metrics_layout.addWidget(metric, index // columns, index % columns)
         for column in range(4):
             self.projection_metrics_layout.setColumnStretch(column, 1 if column < columns else 0)
-
-    def _arrange_analytics_config(self, *, compact: bool) -> None:
-        if hasattr(self, "_analytics_workspace"):
-            return
-        self._clear_grid(self.analytics_config_layout)
-        if compact:
-            self.analytics_config_layout.addWidget(self.goal_panel, 0, 0)
-            self.analytics_config_layout.addWidget(self.performance_panel, 1, 0)
-            self.analytics_config_layout.setColumnStretch(0, 1)
-            self.analytics_config_layout.setColumnStretch(1, 0)
-        else:
-            self.analytics_config_layout.addWidget(self.goal_panel, 0, 0)
-            self.analytics_config_layout.addWidget(self.performance_panel, 0, 1)
-            self.analytics_config_layout.setColumnStretch(0, 1)
-            self.analytics_config_layout.setColumnStretch(1, 1)
 
     def _arrange_header(self, *, compact: bool) -> None:
         self._clear_grid(self.header_layout)
@@ -378,53 +445,18 @@ class EarningsScreen(ResponsiveWidget):
             for offset, button in enumerate(self.header_action_buttons, start=1):
                 self.header_layout.addWidget(button, 0, offset)
 
-    def _arrange_live_tools(self, *, compact: bool) -> None:
-        if hasattr(self, "_log_workspace"):
-            return
-        self._clear_grid(self.live_tools_layout)
-        if compact:
-            self.live_tools_layout.addWidget(self.entry_panel, 0, 0)
-            self.live_tools_layout.addWidget(self.timer_panel, 1, 0)
-            self.live_tools_layout.setColumnStretch(0, 1)
-            self.live_tools_layout.setColumnStretch(1, 0)
-        else:
-            self.live_tools_layout.addWidget(self.entry_panel, 0, 0)
-            self.live_tools_layout.addWidget(self.timer_panel, 0, 1)
-            self.live_tools_layout.setColumnStretch(0, 3)
-            self.live_tools_layout.setColumnStretch(1, 2)
-
-    def _arrange_goal_quest_header(self, *, compact: bool) -> None:
-        if hasattr(self, "_log_workspace"):
-            self._clear_grid(self.goal_quest_header_layout)
-            grid = self.goal_quest_header_layout
-            grid.addWidget(self.goal_quest_title, 0, 0)
-            grid.addWidget(self.goal_quest_level, 0, 1)
-            grid.addWidget(self.goal_quest_create, 1, 0)
-            grid.addWidget(self.goal_quest_adjust, 1, 1)
-            grid.addWidget(self.goal_quest_view, 2, 0, 1, 2)
-            grid.setColumnStretch(0, 1)
-            grid.setColumnStretch(1, 1)
-            for column in range(2, 6):
-                grid.setColumnStretch(column, 0)
-            return
+    def _arrange_goal_quest_header(self, *, compact: bool = True) -> None:
         self._clear_grid(self.goal_quest_header_layout)
-        for column in range(6):
-            self.goal_quest_header_layout.setColumnStretch(column, 0)
-        if compact:
-            self.goal_quest_header_layout.addWidget(self.goal_quest_title, 0, 0, 1, 2)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_level, 0, 2)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_create, 1, 0)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_adjust, 1, 1)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_view, 1, 2)
-            for column in range(3):
-                self.goal_quest_header_layout.setColumnStretch(column, 1)
-        else:
-            self.goal_quest_header_layout.addWidget(self.goal_quest_title, 0, 0)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_level, 0, 1)
-            self.goal_quest_header_layout.setColumnStretch(2, 1)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_create, 0, 3)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_adjust, 0, 4)
-            self.goal_quest_header_layout.addWidget(self.goal_quest_view, 0, 5)
+        grid = self.goal_quest_header_layout
+        grid.addWidget(self.goal_quest_title, 0, 0)
+        grid.addWidget(self.goal_quest_level, 0, 1)
+        grid.addWidget(self.goal_quest_create, 1, 0)
+        grid.addWidget(self.goal_quest_adjust, 1, 1)
+        grid.addWidget(self.goal_quest_view, 2, 0, 1, 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        for column in range(2, 6):
+            grid.setColumnStretch(column, 0)
 
     def _on_breakpoint_changed(self, breakpoint: str):
         compact = breakpoint in ("xs", "sm")
@@ -432,10 +464,8 @@ class EarningsScreen(ResponsiveWidget):
         self._arrange_header(compact=compact)
         self._arrange_metrics(compact=compact)
         self._arrange_analytics_metrics(compact=compact)
-        self._arrange_projection_metrics(compact=compact)
-        self._arrange_analytics_config(compact=compact)
-        self._arrange_goal_quest_header(compact=compact)
-        self._arrange_live_tools(compact=compact)
+        self._arrange_projection_metrics(compact=True)
+        self._arrange_goal_quest_header(compact=True)
         self._arrange_history_toolbar(compact=compact)
         margins = (16, 16, 16, 20) if compact else (32, 24, 32, 24)
         self.content.layout().setContentsMargins(*margins)
@@ -457,821 +487,47 @@ class EarningsScreen(ResponsiveWidget):
             button.setMaximumWidth(16777215)
 
     def _entry_card(self):
-        card = self._surface()
-        grid = QGridLayout(card)
-        grid.setContentsMargins(14, 10, 14, 12)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(7)
-        self.entry_heading = StrongBodyLabel("Add earning")
-        grid.addWidget(self.entry_heading, 0, 0)
-        self.bulk_add_button = PushButton("Add in bulk")
-        self.bulk_add_button.setObjectName("earningsSecondaryAction")
-        self.bulk_add_button.setFixedHeight(32)
-        self.bulk_add_button.setMinimumWidth(112)
-        self.bulk_add_button.clicked.connect(self._add_entries_in_bulk)
-        grid.addWidget(self.bulk_add_button, 0, 1, Qt.AlignmentFlag.AlignRight)
-        self.sku_input = LineEdit()
-        self.sku_input.setPlaceholderText("SKU (required)")
-        self.name_input = LineEdit()
-        self.name_input.setPlaceholderText("Optional product name")
-        self.brand_input = ComboBox()
-        self.type_input = ComboBox()
-        for key, label in PRODUCT_TYPES:
-            self.type_input.addItem(label, userData=key)
-        self.date_input = QDateTimeEdit(datetime.now())
-        configure_earnings_datetime_edit(self.date_input)
-        self.add_button = AnimatedSubmitButton("Add earning")
-        self.add_button.setObjectName("earningsPrimaryAction")
-        self.add_button.clicked.connect(self._add_entry)
-        self.sku_input.returnPressed.connect(self._add_entry)
-        self.sku_label = CaptionLabel("SKU *")
-        self.name_label = CaptionLabel("Product name")
-        self.brand_label = CaptionLabel("Brand")
-        self.type_label = CaptionLabel("Product type")
-        self.date_label = CaptionLabel("Date and time")
-
-        def field(label: QLabel, control: QWidget) -> QWidget:
-            wrapper = QWidget()
-            wrapper.setObjectName("earningsField")
-            wrapper.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            wrapper.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-            box = QVBoxLayout(wrapper)
-            box.setContentsMargins(0, 0, 0, 0)
-            box.setSpacing(5)
-            box.addWidget(label)
-            box.addWidget(control)
-            return wrapper
-
-        grid.addWidget(field(self.sku_label, self.sku_input), 1, 0)
-        grid.addWidget(field(self.name_label, self.name_input), 1, 1)
-        grid.addWidget(field(self.brand_label, self.brand_input), 2, 0)
-        grid.addWidget(field(self.type_label, self.type_input), 2, 1)
-        grid.addWidget(field(self.date_label, self.date_input), 3, 0)
-        button_wrapper = QWidget()
-        button_wrapper.setObjectName("earningsField")
-        button_wrapper.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        button_layout = QVBoxLayout(button_wrapper)
-        button_layout.setContentsMargins(0, 0, 0, 0)
-        button_layout.setSpacing(5)
-        button_layout.addSpacing(self.date_label.sizeHint().height())
-        button_layout.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignRight)
-        self.batch_counter = BatchProgressTicks()
-        button_layout.addWidget(self.batch_counter, 0, Qt.AlignmentFlag.AlignRight)
-        grid.addWidget(button_wrapper, 3, 1)
-        self.earning_burst = EarningsBurstBadge(card)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        return card
+        return build_entry_panel(self)
 
     def _timer_card(self):
-        card = self._surface()
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 10, 14, 12)
-        layout.setSpacing(6)
-        row = QHBoxLayout()
-        self.timer_heading = StrongBodyLabel("Work timer")
-        row.addWidget(self.timer_heading)
-        row.addStretch()
-        self.timer_mode = ComboBox()
-        self.timer_mode.addItem("Stopwatch", userData="stopwatch")
-        self.timer_mode.addItem("Countdown", userData="countdown")
-        self.timer_mode.currentIndexChanged.connect(self._timer_mode_changed)
-        row.addWidget(self.timer_mode)
-        layout.addLayout(row)
-        self.timer_display = QLabel("00:00:00")
-        self.timer_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.timer_display.setFont(QFont(FONTS["family"], 30, QFont.Weight.Bold))
-        layout.addWidget(self.timer_display)
-        self.session_earnings = StrongBodyLabel("Session earnings: €0.00")
-        self.session_earnings.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.session_earnings.setObjectName("sessionEarnings")
-        layout.addWidget(self.session_earnings)
-        self.session_products = CaptionLabel("SKUs logged this session: 0")
-        self.session_products.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.session_products)
-        self.timer_status = CaptionLabel("Ready")
-        self.timer_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.timer_status)
-        self.quest_progress = QuestProgressWidget(card)
-        layout.addWidget(self.quest_progress)
-        countdown = QHBoxLayout()
-        self.countdown_minutes = QSpinBox()
-        self.countdown_minutes.setRange(1, 24 * 60)
-        self.countdown_minutes.setValue(25)
-        self.countdown_minutes.setSuffix(" min")
-        countdown.addWidget(self.countdown_minutes)
-        for value in (25, 45, 60):
-            button = PushButton(str(value))
-            button.setToolTip(f"{value} minutes")
-            button.clicked.connect(lambda _=False, minutes=value: self.countdown_minutes.setValue(minutes))
-            countdown.addWidget(button)
-        self.countdown_row = QWidget()
-        self.countdown_row.setLayout(countdown)
-        self.countdown_row.setVisible(False)
-        layout.addWidget(self.countdown_row)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        actions.addStretch()
-        self.timer_start = PrimaryPushButton("Start", self)
-        self.timer_pause = PrimaryPushButton("Pause", self)
-        self.timer_finish = PushButton("Finish session", self)
-        self.timer_reset = PushButton("Discard", self)
-        self.timer_start.setObjectName("timerStart")
-        self.timer_pause.setObjectName("timerStart")
-        self.timer_finish.setObjectName("timerSecondary")
-        self.timer_reset.setObjectName("earningsDangerAction")
-        for button in (self.timer_start, self.timer_pause, self.timer_finish, self.timer_reset):
-            button.setFixedHeight(36)
-        self.timer_start.setMinimumWidth(96)
-        self.timer_pause.setMinimumWidth(96)
-        self.timer_finish.setMinimumWidth(132)
-        self.timer_reset.setMinimumWidth(84)
-        self.timer_start.clicked.connect(self._start_or_resume)
-        self.timer_pause.clicked.connect(self._pause_timer)
-        self.timer_finish.clicked.connect(self._finish_timer)
-        self.timer_reset.clicked.connect(self._reset_timer)
-        actions.addWidget(self.timer_start)
-        actions.addWidget(self.timer_pause)
-        actions.addWidget(self.timer_finish)
-        actions.addWidget(self.timer_reset)
-        actions.addStretch()
-        layout.addLayout(actions)
-        self.quest_celebration = QuestCelebrationOverlay(card)
-        self._set_timer_action_labels("ready")
-        return card
+        return build_timer_panel(self)
 
     def _goal_quest_card(self) -> QWidget:
-        card = self._surface()
-        card.setObjectName("earningsGoalQuest")
-        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(18, 14, 18, 15)
-        layout.setSpacing(SPACING["sm"])
-        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-
-        self.goal_quest_header_layout = QGridLayout()
-        self.goal_quest_header_layout.setHorizontalSpacing(SPACING["sm"])
-        self.goal_quest_header_layout.setVerticalSpacing(SPACING["sm"])
-        self.goal_quest_title = StrongBodyLabel("Current money goal")
-        self.goal_quest_title.setWordWrap(True)
-        self.goal_quest_level = CaptionLabel("")
-        self.goal_quest_level.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-
-        self.goal_quest_create = PrimaryPushButton("Create goal")
-        self.goal_quest_adjust = PushButton("Adjust progress")
-        self.goal_quest_view = PushButton("View forecast")
-        self.goal_quest_create.setObjectName("earningsPrimaryAction")
-        self.goal_quest_adjust.setObjectName("earningsSecondaryAction")
-        self.goal_quest_view.setObjectName("earningsSecondaryAction")
-        for button in (
-            self.goal_quest_create,
-            self.goal_quest_adjust,
-            self.goal_quest_view,
-        ):
-            button.setFixedHeight(34)
-            button.setMinimumWidth(104)
-        self.goal_quest_create.clicked.connect(self._create_goal)
-        self.goal_quest_adjust.clicked.connect(self._add_goal_adjustment)
-        self.goal_quest_view.clicked.connect(lambda: self._switch_section("analytics"))
-        self._arrange_goal_quest_header(compact=False)
-        layout.addLayout(self.goal_quest_header_layout)
-
-        self.goal_quest_empty = BodyLabel("")
-        self.goal_quest_empty.setWordWrap(True)
-        layout.addWidget(self.goal_quest_empty)
-
-        self.goal_quest_details = QWidget()
-        self.goal_quest_details.setObjectName("earningsGoalQuestDetails")
-        details = QHBoxLayout(self.goal_quest_details)
-        details.setContentsMargins(0, 0, 0, 0)
-        details.setSpacing(SPACING["sm"])
-        details.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-
-        self.goal_quest_image = QLabel()
-        self.goal_quest_image.setObjectName("earningsGoalImage")
-        self.goal_quest_image.setProperty("ubAllowBg", True)
-        self.goal_quest_image.setFixedSize(76, 76)
-        self.goal_quest_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        details.addWidget(self.goal_quest_image, 0, Qt.AlignmentFlag.AlignTop)
-
-        metrics = QWidget()
-        metrics.setObjectName("earningsGoalQuestMetrics")
-        metrics_layout = QVBoxLayout(metrics)
-        metrics_layout.setContentsMargins(0, 0, 0, 0)
-        metrics_layout.setSpacing(SPACING["sm"])
-
-        value_row = QHBoxLayout()
-        value_row.setSpacing(SPACING["sm"])
-        self.goal_quest_value = StrongBodyLabel("")
-        self.goal_quest_value.setWordWrap(True)
-        self.goal_quest_percentage = StrongBodyLabel("")
-        self.goal_quest_percentage.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.goal_quest_percentage.setMinimumWidth(64)
-        value_row.addWidget(self.goal_quest_value, 1)
-        value_row.addWidget(self.goal_quest_percentage)
-        metrics_layout.addLayout(value_row)
-
-        self.goal_quest_progress = GoalMilestoneBar()
-        self.goal_quest_progress.setFixedHeight(14)
-        metrics_layout.addWidget(self.goal_quest_progress)
-
-        footer = QHBoxLayout()
-        footer.setSpacing(SPACING["sm"])
-        self.goal_quest_next = CaptionLabel("")
-        self.goal_quest_next.setWordWrap(True)
-        self.goal_quest_remaining = CaptionLabel("")
-        self.goal_quest_remaining.setWordWrap(True)
-        self.goal_quest_remaining.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        footer.addWidget(self.goal_quest_next, 1)
-        footer.addWidget(self.goal_quest_remaining, 1)
-        metrics_layout.addLayout(footer)
-        details.addWidget(metrics, 1)
-        layout.addWidget(self.goal_quest_details)
-        return card
+        return build_goal_quest_panel(self)
 
     def _projection_card(self):
-        card = self._surface()
-        card.setToolTip(
-            "Estimates use your measured effective hourly rate and configured work schedule. "
-            "They do not account for holidays, breaks, or changes in pace."
-        )
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(4)
-        self.projection_heading = StrongBodyLabel("Income at your current pace")
-        self.projection_basis = CaptionLabel("")
-        self.projection_basis.setWordWrap(True)
-        layout.addWidget(self.projection_heading)
-        layout.addWidget(self.projection_basis)
-        self.projection_metrics_layout = QGridLayout()
-        self.projection_metrics_layout.setHorizontalSpacing(12)
-        self.projection_metrics_layout.setVerticalSpacing(6)
-        self.projection_day = ProjectionMetric("Work day")
-        self.projection_week = ProjectionMetric("Work week")
-        self.projection_month = ProjectionMetric("Average month")
-        self.projection_year = ProjectionMetric("Work year")
-        self.projection_metrics = (
-            self.projection_day,
-            self.projection_week,
-            self.projection_month,
-            self.projection_year,
-        )
-        self._arrange_projection_metrics(compact=False)
-        layout.addLayout(self.projection_metrics_layout)
-        return card
+        return build_projection_panel(self)
 
     def _goal_card(self):
-        card = self._surface()
-        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(0)
-        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        header = QHBoxLayout()
-        self.goal_heading = StrongBodyLabel("Money goal and forecast")
-        header.addWidget(self.goal_heading)
-        header.addStretch()
-        self.goal_create = PrimaryPushButton("Create goal")
-        self.goal_create.setObjectName("earningsPrimaryAction")
-        self.goal_create.setFixedSize(128, 34)
-        self.goal_edit = PushButton("Edit")
-        self.goal_adjust = PushButton("Add progress")
-        self.goal_archive = PushButton("Archive")
-        self.goal_adjust.setObjectName("earningsSecondaryAction")
-        self.goal_edit.setObjectName("earningsSecondaryAction")
-        self.goal_archive.setObjectName("earningsSecondaryAction")
-        self.goal_edit.setFixedHeight(34)
-        self.goal_edit.setMinimumWidth(70)
-        self.goal_adjust.setFixedHeight(34)
-        self.goal_adjust.setMinimumWidth(108)
-        self.goal_archive.setFixedHeight(34)
-        self.goal_archive.setMinimumWidth(82)
-        self.goal_create.clicked.connect(self._create_goal)
-        self.goal_adjust.clicked.connect(self._add_goal_adjustment)
-        self.goal_edit.clicked.connect(self._edit_goal)
-        self.goal_archive.clicked.connect(self._archive_goal)
-        header.addWidget(self.goal_create)
-        header.addWidget(self.goal_adjust)
-        header.addWidget(self.goal_edit)
-        header.addWidget(self.goal_archive)
-        layout.addLayout(header)
-
-        self.goal_empty = BodyLabel("Create a money goal to see your forecast.")
-        self.goal_empty.setWordWrap(True)
-        self.goal_empty.setContentsMargins(0, SPACING["sm"], 0, 0)
-        layout.addWidget(self.goal_empty)
-
-        self.goal_details = QWidget()
-        self.goal_details.setObjectName("earningsGoalDetails")
-        self.goal_details.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
-        )
-        details = QVBoxLayout(self.goal_details)
-        details.setContentsMargins(0, SPACING["md"], 0, 0)
-        details.setSpacing(0)
-        details.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-
-        hero = QHBoxLayout()
-        hero.setSpacing(SPACING["md"])
-        self.goal_image = QLabel()
-        self.goal_image.setObjectName("earningsGoalImage")
-        self.goal_image.setProperty("ubAllowBg", True)
-        self.goal_image.setFixedSize(112, 84)
-        self.goal_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hero.addWidget(self.goal_image, 0, Qt.AlignmentFlag.AlignTop)
-
-        primary = QWidget()
-        primary.setObjectName("earningsGoalPrimary")
-        primary_layout = QVBoxLayout(primary)
-        primary_layout.setContentsMargins(0, 0, 0, 0)
-        primary_layout.setSpacing(SPACING["xs"])
-        self.goal_custom_title = StrongBodyLabel("")
-        self.goal_custom_title.setWordWrap(True)
-        primary_layout.addWidget(self.goal_custom_title)
-
-        summary = QHBoxLayout()
-        summary.setSpacing(SPACING["sm"])
-        self.goal_title = BodyLabel("")
-        self.goal_title.setWordWrap(True)
-        self.goal_percentage = BodyLabel("")
-        self.goal_percentage.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.goal_percentage.setMinimumWidth(64)
-        summary.addWidget(self.goal_title, 1)
-        summary.addWidget(self.goal_percentage)
-        primary_layout.addLayout(summary)
-
-        self.goal_remaining = CaptionLabel("")
-        self.goal_remaining.setWordWrap(True)
-        primary_layout.addWidget(self.goal_remaining)
-
-        self.goal_progress = QProgressBar()
-        self.goal_progress.setRange(0, 1000)
-        self.goal_progress.setTextVisible(False)
-        self.goal_progress.setFixedHeight(12)
-        primary_layout.addWidget(self.goal_progress)
-        hero.addWidget(primary, 1)
-        details.addLayout(hero)
-
-        self.goal_adjustment_block = QWidget()
-        self.goal_adjustment_block.setObjectName("earningsGoalAdjustment")
-        self.goal_adjustment_block.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
-        )
-        adjustment_layout = QVBoxLayout(self.goal_adjustment_block)
-        adjustment_layout.setContentsMargins(0, SPACING["sm"], 0, 0)
-        adjustment_layout.setSpacing(SPACING["xs"])
-        adjustment_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.goal_adjustment_summary = CaptionLabel("")
-        self.goal_adjustment_summary.setWordWrap(True)
-        self.goal_adjustment_note = CaptionLabel("")
-        self.goal_adjustment_note.setWordWrap(True)
-        adjustment_layout.addWidget(self.goal_adjustment_summary)
-        adjustment_layout.addWidget(self.goal_adjustment_note)
-        details.addWidget(self.goal_adjustment_block)
-
-        self.goal_forecast_block = QWidget()
-        self.goal_forecast_block.setObjectName("earningsGoalForecast")
-        self.goal_forecast_block.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
-        )
-        forecast_layout = QVBoxLayout(self.goal_forecast_block)
-        forecast_layout.setContentsMargins(0, SPACING["md"], 0, 0)
-        forecast_layout.setSpacing(SPACING["xs"])
-        forecast_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.goal_forecast = BodyLabel("")
-        self.goal_forecast.setWordWrap(True)
-        self.goal_forecast_detail = CaptionLabel("")
-        self.goal_forecast_detail.setWordWrap(True)
-        forecast_layout.addWidget(self.goal_forecast)
-        forecast_layout.addWidget(self.goal_forecast_detail)
-
-        self.goal_deadline = CaptionLabel("")
-        self.goal_deadline.setWordWrap(True)
-        self.goal_deadline.setContentsMargins(0, SPACING["xs"], 0, 0)
-        forecast_layout.addWidget(self.goal_deadline)
-        details.addWidget(self.goal_forecast_block)
-        layout.addWidget(self.goal_details)
-        self._goal_is_complete = False
-        return card
+        return build_goal_panel(self)
 
     def _analytics_card(self):
-        card = self._surface()
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 10, 14, 12)
-        layout.setSpacing(7)
-        header = QHBoxLayout()
-        self.analytics_heading = StrongBodyLabel("Earnings trend")
-        header.addWidget(self.analytics_heading)
-        header.addStretch()
-        self.period = ComboBox()
-        for label, key in (("Hourly", "hourly"), ("Daily", "daily"), ("Weekly", "weekly"),
-                           ("Monthly", "monthly"), ("Quarterly", "quarterly"),
-                           ("Yearly", "yearly"), ("All time", "all_time")):
-            self.period.addItem(label, userData=key)
-        self.period.setCurrentIndex(1)
-        self.period.currentIndexChanged.connect(self._refresh_analytics)
-        header.addWidget(self.period)
-        layout.addLayout(header)
-        self.chart = EarningsChart()
-        self.analytics_empty = QWidget()
-        self.analytics_empty.setObjectName("earningsEmptyState")
-        self.analytics_empty.setMinimumHeight(118)
-        self.analytics_empty.setMaximumHeight(132)
-        empty_layout = QVBoxLayout(self.analytics_empty)
-        empty_layout.setContentsMargins(12, 10, 12, 10)
-        empty_layout.setSpacing(5)
-        empty_layout.addStretch()
-        self.analytics_empty_title = StrongBodyLabel("No earnings recorded yet")
-        self.analytics_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.analytics_empty_body = CaptionLabel(
-            "Add your first earning to start seeing trends, hourly rate, brands, and product-type breakdowns."
-        )
-        self.analytics_empty_body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.analytics_empty_body.setWordWrap(True)
-        self.analytics_empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.analytics_empty_add = PrimaryPushButton("Add earning")
-        self.analytics_empty_add.setObjectName("earningsPrimaryAction")
-        self.analytics_empty_add.setFixedSize(140, 34)
-        self.analytics_empty_add.clicked.connect(self._go_to_logging)
-        empty_layout.addWidget(self.analytics_empty_title)
-        empty_layout.addWidget(self.analytics_empty_body)
-        empty_layout.addWidget(self.analytics_empty_add, 0, Qt.AlignmentFlag.AlignCenter)
-        empty_layout.addStretch()
-        layout.addWidget(self.analytics_empty)
-        layout.addWidget(self.chart)
-        breakdown = QHBoxLayout()
-        self.type_breakdown = CaptionLabel("")
-        self.type_breakdown.setWordWrap(True)
-        self.brand_breakdown = CaptionLabel("")
-        self.brand_breakdown.setWordWrap(True)
-        breakdown.addWidget(self.type_breakdown, 1)
-        breakdown.addWidget(self.brand_breakdown, 1)
-        layout.addLayout(breakdown)
-        return card
+        return build_trend_panel(self)
 
     def _performance_card(self):
-        card = self._surface()
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 16)
-        layout.setSpacing(12)
-        header = QHBoxLayout()
-        self.performance_heading = StrongBodyLabel("Daily and weekly targets")
-        header.addWidget(self.performance_heading)
-        header.addStretch()
-        self.streak_label = CaptionLabel("")
-        self.streak_label.setObjectName("earningsStreakBadge")
-        self.streak_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.streak_label.setMinimumHeight(26)
-        header.addWidget(self.streak_label)
-        layout.addLayout(header)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(8)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        self.performance_widgets = {}
-        definitions = (
-            ("daily_money", "Daily earnings", "earnings.performance.daily_money"),
-            ("weekly_money", "Weekly earnings", "earnings.performance.weekly_money"),
-            ("daily_time", "Daily work time", "earnings.performance.daily_time"),
-            ("weekly_time", "Weekly work time", "earnings.performance.weekly_time"),
-        )
-        self.performance_label_keys = {}
-        for index, (key, label, label_key) in enumerate(definitions):
-            target = PerformanceTargetWidget(label)
-            grid.addWidget(target, index // 2, index % 2)
-            self.performance_widgets[key] = target
-            self.performance_label_keys[key] = label_key
-        layout.addLayout(grid)
-        self.no_performance_targets = CaptionLabel("Set targets in Earnings settings to see progress and streaks.")
-        self.no_performance_targets.setWordWrap(True)
-        layout.addWidget(self.no_performance_targets)
+        return build_performance_panel(self)
 
-        self.activity_block = QWidget()
-        self.activity_block.setObjectName("earningsActivityBlock")
-        self.activity_block.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        activity_layout = QVBoxLayout(self.activity_block)
-        activity_layout.setContentsMargins(12, 11, 12, 12)
-        activity_layout.setSpacing(7)
-        heatmap_header = QHBoxLayout()
-        self.activity_heatmap_heading = CaptionLabel("Product activity · last 30 days")
-        self.activity_heatmap_heading.setObjectName("activityHeatmapHeading")
-        heatmap_header.addWidget(self.activity_heatmap_heading)
-        heatmap_header.addStretch()
-        self.activity_heatmap_legend = ActivityLegend(self.main.i18n.tr)
-        heatmap_header.addWidget(self.activity_heatmap_legend)
-        activity_layout.addLayout(heatmap_header)
-        self.activity_heatmap_explanation = CaptionLabel(
-            "Each square is one day. Darker means more SKUs logged."
-        )
-        self.activity_heatmap_explanation.setWordWrap(True)
-        activity_layout.addWidget(self.activity_heatmap_explanation)
-        self.activity_heatmap = ActivityHeatmap(self.main.i18n.tr)
-        activity_layout.addWidget(self.activity_heatmap)
-
-        self.activity_summary = QWidget()
-        self.activity_summary.setObjectName("earningsActivitySummary")
-        summary_layout = QGridLayout(self.activity_summary)
-        summary_layout.setContentsMargins(0, 2, 0, 0)
-        summary_layout.setHorizontalSpacing(8)
-        summary_layout.setVerticalSpacing(2)
-        self.activity_summary_widgets = []
-        self.activity_summary_cards = []
-        for column in range(3):
-            metric = ActivityMetricTile()
-            metric.setObjectName("earningsActivityMetric")
-            metric_layout = QVBoxLayout(metric)
-            metric_layout.setContentsMargins(10, 8, 10, 8)
-            metric_layout.setSpacing(1)
-            value = QLabel("0")
-            value.setObjectName("earningsActivityValue")
-            caption = CaptionLabel("")
-            caption.setObjectName("earningsActivityCaption")
-            metric_layout.addWidget(value)
-            metric_layout.addWidget(caption)
-            summary_layout.addWidget(metric, 0, column)
-            summary_layout.setColumnStretch(column, 1)
-            self.activity_summary_widgets.append((value, caption))
-            self.activity_summary_cards.append(metric)
-        activity_layout.addWidget(self.activity_summary)
-        layout.addWidget(self.activity_block)
-        return card
+    def _activity_block(self) -> QWidget:
+        return build_activity_block(self)
 
     def _history_card(self):
-        card = QWidget()
-        card.setObjectName("earningsFlatSection")
-        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        heading_row = QHBoxLayout()
-        self.history_heading = StrongBodyLabel("History")
-        self.filtered_total = StrongBodyLabel("")
-        heading_row.addWidget(self.history_heading)
-        heading_row.addStretch()
-        heading_row.addWidget(self.filtered_total)
-        self.history_heading_row = heading_row
-        layout.addLayout(heading_row)
-
-        self.search = LineEdit()
-        self.search.setPlaceholderText("Search SKU, name, or brand")
-        self.search.textChanged.connect(self._refresh_entries)
-        self.filter_brand = ComboBox()
-        self.filter_brand.currentIndexChanged.connect(self._refresh_entries)
-        self.filter_type = ComboBox()
-        self.filter_type.addItem("All types", userData=None)
-        for key, label in PRODUCT_TYPES:
-            self.filter_type.addItem(label, userData=key)
-        self.filter_type.currentIndexChanged.connect(self._refresh_entries)
-        self.filter_source = ComboBox()
-        self.filter_source.addItem(self.main.i18n.tr("earnings.history.source.all"), userData=None)
-        self.filter_source.addItem(self.main.i18n.tr("earnings.history.source.manual"), userData="manual")
-        self.filter_source.currentIndexChanged.connect(self._refresh_entries)
-        self.filter_date = ComboBox()
-        self.filter_date.addItem("All dates", userData=None)
-        self.filter_date.addItem("Today", userData=1)
-        self.filter_date.addItem("Last 7 days", userData=7)
-        self.filter_date.addItem("Last 30 days", userData=30)
-        self.filter_date.currentIndexChanged.connect(self._refresh_entries)
-        self.clear_filters_button = PushButton("Clear filters")
-        self.clear_filters_button.setObjectName("earningsSecondaryAction")
-        self.clear_filters_button.clicked.connect(self._clear_history_filters)
-        self.clear_filters_button.setVisible(False)
-        self.edit_entry_button = PushButton("Edit")
-        self.edit_entry_button.setObjectName("earningsSecondaryAction")
-        self.edit_entry_button.setToolTip("Edit selected earning")
-        self.edit_entry_button.clicked.connect(self._edit_selected_entry)
-        self.edit_entry_button.setVisible(False)
-        self.bulk_edit_button = PushButton("Edit selected")
-        self.bulk_edit_button.setObjectName("earningsSecondaryAction")
-        self.bulk_edit_button.setToolTip(
-            "Apply the same brand, product type, or date to selected earnings"
-        )
-        self.bulk_edit_button.clicked.connect(self._bulk_edit_selected_entries)
-        self.bulk_edit_button.setVisible(False)
-        self.history_heading_row.insertWidget(2, self.bulk_edit_button)
-        self.delete_entry_button = PushButton("Delete")
-        self.delete_entry_button.setObjectName("earningsDangerAction")
-        self.delete_entry_button.setToolTip("Delete selected earning")
-        self.delete_entry_button.clicked.connect(self._delete_selected_entry)
-        self.delete_entry_button.setVisible(False)
-        for combo in (self.filter_brand, self.filter_type, self.filter_source, self.filter_date):
-            combo.setMinimumWidth(90)
-            combo.setMaximumWidth(150)
-            combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.edit_entry_button.setMinimumWidth(72)
-        self.edit_entry_button.setMaximumWidth(110)
-        self.edit_entry_button.setFixedHeight(34)
-        self.bulk_edit_button.setMinimumWidth(112)
-        self.bulk_edit_button.setMaximumWidth(170)
-        self.bulk_edit_button.setFixedHeight(34)
-        self.delete_entry_button.setMinimumWidth(78)
-        self.delete_entry_button.setMaximumWidth(110)
-        self.delete_entry_button.setFixedHeight(34)
-        self.clear_filters_button.setFixedHeight(34)
-
-        self.history_toolbar = QWidget()
-        self.history_toolbar.setObjectName("earningsToolbar")
-        self.history_toolbar_layout = QGridLayout(self.history_toolbar)
-        self.history_toolbar_layout.setContentsMargins(0, 0, 0, 0)
-        self.history_toolbar_layout.setHorizontalSpacing(8)
-        self.history_toolbar_layout.setVerticalSpacing(8)
-        self.history_toolbar_widgets = (
-            self.search,
-            self.filter_brand,
-            self.filter_type,
-            self.filter_source,
-            self.filter_date,
-            self.clear_filters_button,
-            self.edit_entry_button,
-            self.delete_entry_button,
-        )
-        self._arrange_history_toolbar(compact=False)
-        layout.addWidget(self.history_toolbar)
-        self.selection_hint = CaptionLabel("")
-        self.selection_hint.setWordWrap(True)
-        layout.addWidget(self.selection_hint)
-
-        self.history_tabs = QTabWidget()
-        self.history_tabs.setObjectName("earningsHistoryTabs")
-        self.entries_table = QTableWidget(0, 10)
-        self.entries_table.setObjectName("earningsEntriesTable")
-        self.entries_table.setHorizontalHeaderLabels(
-            ["#", "Date", "SKU", "Name", "Brand", "Type", "Source", "Earning", "Session", "ID"]
-        )
-        self.entries_table.setColumnHidden(9, True)
-        self.entries_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.entries_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.entries_table.setAccessibleName("Earnings history")
-        self.entries_table.setAccessibleDescription(
-            "Use Control-click or Shift-click to select multiple earnings; Control+A selects all"
-        )
-        self.entries_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.entries_table.setAlternatingRowColors(True)
-        self.entries_table.setShowGrid(False)
-        self.entries_table.setWordWrap(False)
-        self.entries_table.verticalHeader().setVisible(False)
-        self.entries_table.verticalHeader().setDefaultSectionSize(36)
-        self.entries_table.horizontalHeader().setMinimumHeight(42)
-        self.entries_table.horizontalHeader().setHighlightSections(False)
-        self.entries_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.entries_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.entries_table.setSortingEnabled(True)
-        self.entries_table.doubleClicked.connect(self._edit_selected_entry)
-        self.entries_table.itemSelectionChanged.connect(self._update_history_actions)
-        entries_header = self.entries_table.horizontalHeader()
-        entries_header.setDefaultAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.entries_table.horizontalHeaderItem(0).setTextAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-        for column in range(9):
-            entries_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-        entries_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        for column, width in {
-            0: 54,
-            1: 150,
-            2: 120,
-            4: 120,
-            5: 100,
-            6: 125,
-            7: 100,
-            8: 110,
-        }.items():
-            self.entries_table.setColumnWidth(column, width)
-
-        self.entries_empty_state = QWidget()
-        self.entries_empty_state.setObjectName("earningsEmptyState")
-        empty_layout = QVBoxLayout(self.entries_empty_state)
-        empty_layout.setContentsMargins(16, 18, 16, 18)
-        empty_layout.setSpacing(5)
-        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.entries_empty_title = StrongBodyLabel("No earnings yet")
-        self.entries_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.entries_empty_body = CaptionLabel("Your logged products will appear here.")
-        self.entries_empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.entries_empty_add = PrimaryPushButton("Add earning")
-        self.entries_empty_add.setObjectName("earningsPrimaryAction")
-        self.entries_empty_add.setFixedSize(140, 34)
-        self.entries_empty_add.clicked.connect(self._go_to_logging)
-        empty_layout.addWidget(self.entries_empty_title)
-        empty_layout.addWidget(self.entries_empty_body)
-        empty_layout.addWidget(self.entries_empty_add, 0, Qt.AlignmentFlag.AlignCenter)
-
-        self.entries_stack = QStackedWidget()
-        self.entries_stack.addWidget(self.entries_table)
-        self.entries_stack.addWidget(self.entries_empty_state)
-        entry_page = QWidget()
-        entry_layout = QVBoxLayout(entry_page)
-        entry_layout.setContentsMargins(0, 8, 0, 0)
-        entry_layout.addWidget(self.entries_stack)
-        self.history_tabs.addTab(entry_page, "Earnings")
-        self.sessions_table = QTableWidget(0, 8)
-        self.sessions_table.setObjectName("earningsSessionsTable")
-        self.sessions_table.setHorizontalHeaderLabels(
-            ["Started", "Mode", "Status", "Target", "Worked", "Products", "Earned", "€/hour"]
-        )
-        self.sessions_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.sessions_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.sessions_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.sessions_table.setAlternatingRowColors(True)
-        self.sessions_table.setShowGrid(False)
-        self.sessions_table.setWordWrap(False)
-        self.sessions_table.verticalHeader().setVisible(False)
-        self.sessions_table.verticalHeader().setDefaultSectionSize(36)
-        self.sessions_table.horizontalHeader().setMinimumHeight(42)
-        self.sessions_table.horizontalHeader().setHighlightSections(False)
-        self.sessions_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.sessions_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        sessions_header = self.sessions_table.horizontalHeader()
-        sessions_header.setDefaultAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        sessions_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column in range(1, 8):
-            sessions_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-
-        self.sessions_empty_state = QWidget()
-        self.sessions_empty_state.setObjectName("earningsEmptyState")
-        sessions_empty_layout = QVBoxLayout(self.sessions_empty_state)
-        sessions_empty_layout.setContentsMargins(16, 18, 16, 18)
-        sessions_empty_layout.setSpacing(5)
-        sessions_empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sessions_empty_title = StrongBodyLabel("No work sessions yet")
-        self.sessions_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sessions_empty_body = CaptionLabel("Start the timer to track your effective hourly rate.")
-        self.sessions_empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sessions_empty_add = PrimaryPushButton("Open timer")
-        self.sessions_empty_add.setObjectName("earningsPrimaryAction")
-        self.sessions_empty_add.setFixedSize(140, 34)
-        self.sessions_empty_add.clicked.connect(self._go_to_logging)
-        sessions_empty_layout.addWidget(self.sessions_empty_title)
-        sessions_empty_layout.addWidget(self.sessions_empty_body)
-        sessions_empty_layout.addWidget(self.sessions_empty_add, 0, Qt.AlignmentFlag.AlignCenter)
-
-        self.sessions_stack = QStackedWidget()
-        self.sessions_stack.addWidget(self.sessions_table)
-        self.sessions_stack.addWidget(self.sessions_empty_state)
-        sessions_page = QWidget()
-        sessions_layout = QVBoxLayout(sessions_page)
-        sessions_layout.setContentsMargins(0, 8, 0, 0)
-        sessions_layout.addWidget(self.sessions_stack)
-        self.history_tabs.addTab(sessions_page, "Work sessions")
-        self.history_tabs.setMinimumHeight(420)
-        self.history_tabs.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
-        layout.addWidget(self.history_tabs, 1)
-        return card
+        return build_history_panel(self)
 
     def _arrange_history_toolbar(self, *, compact: bool) -> None:
-        if hasattr(self, "_record_filter_fields"):
-            grid = self.history_toolbar_layout
-            self._clear_grid(grid)
-            columns = 2 if compact else 5
-            for index, field in enumerate(self._record_filter_fields):
-                grid.addWidget(field, index // columns, index % columns)
-            for column in range(5):
-                grid.setColumnStretch(column, 2 if column == 0 else 1 if column < columns else 0)
-            row = (len(self._record_filter_fields) - 1) // columns + 1
-            for column, button in enumerate((self.clear_filters_button, self.edit_entry_button, self.delete_entry_button)):
-                grid.addWidget(button, row, column)
+        grid = getattr(self, "history_toolbar_layout", None)
+        if grid is None or not hasattr(self, "_record_filter_fields"):
             return
-        layout = getattr(self, "history_toolbar_layout", None)
-        if layout is None:
-            return
-        self._clear_grid(layout)
-        if compact:
-            layout.addWidget(self.search, 0, 0, 1, 3)
-            layout.addWidget(self.clear_filters_button, 0, 3)
-            layout.addWidget(self.edit_entry_button, 0, 4)
-            layout.addWidget(self.delete_entry_button, 0, 5)
-            layout.addWidget(self.filter_brand, 1, 0)
-            layout.addWidget(self.filter_type, 1, 1)
-            layout.addWidget(self.filter_source, 1, 2)
-            layout.addWidget(self.filter_date, 1, 3, 1, 3)
-            layout.setColumnStretch(0, 1)
-            layout.setColumnStretch(1, 1)
-            layout.setColumnStretch(2, 1)
-            layout.setColumnStretch(3, 1)
-            layout.setColumnStretch(4, 1)
-            layout.setColumnStretch(5, 1)
-        else:
-            for column, widget in enumerate(self.history_toolbar_widgets):
-                layout.addWidget(widget, 0, column)
-            layout.setColumnStretch(0, 2)
-            for column in range(1, len(self.history_toolbar_widgets)):
-                layout.setColumnStretch(column, 0)
+        self._clear_grid(grid)
+        columns = 2 if compact else 5
+        for index, field in enumerate(self._record_filter_fields):
+            grid.addWidget(field, index // columns, index % columns)
+        for column in range(5):
+            grid.setColumnStretch(column, 2 if column == 0 else 1 if column < columns else 0)
+        row = (len(self._record_filter_fields) - 1) // columns + 1
+        for column, button in enumerate(
+            (self.clear_filters_button, self.edit_entry_button, self.delete_entry_button)
+        ):
+            grid.addWidget(button, row, column)
 
     def _go_to_logging(self) -> None:
         self._switch_section("logging")
@@ -1286,6 +542,9 @@ class EarningsScreen(ResponsiveWidget):
             combo.setCurrentIndex(0)
         for control in controls:
             control.blockSignals(False)
+        debounce = getattr(self.search, "_debounce_timer", None)
+        if debounce is not None and debounce.isActive():
+            debounce.stop()
         self._refresh_entries()
 
     def _history_filters_active(self) -> bool:
@@ -1376,10 +635,8 @@ class EarningsScreen(ResponsiveWidget):
         else:
             rate_subtitle = "Timed earnings per tracked hour"
         self.metric_rate.set_values(money(values["effective_hourly_cents"]), rate_subtitle)
-        self.analytics_total.set_values(money(values["all_cents"]), "Across all recorded earnings")
         self.analytics_products.set_values(f"{values['all_count']:,}", "Paid products recorded")
         self.analytics_hours.set_values(f"{values['all_seconds'] / 3600:.1f} h", "Tracked work time")
-        self.analytics_rate.set_values(money(values["effective_hourly_cents"]), rate_subtitle)
         self._refresh_projections(values)
 
     def _refresh_projections(self, summary: dict[str, Any] | None = None) -> None:
@@ -1696,7 +953,6 @@ class EarningsScreen(ResponsiveWidget):
         self.goal_panel.updateGeometry()
         self.goal_quest_details.updateGeometry()
         self.goal_quest_panel.updateGeometry()
-        self.analytics_config_layout.invalidate()
 
     def _refresh_analytics(self):
         chart_data = self.service.trend_data(self.period.currentData() or "daily")
@@ -1834,6 +1090,7 @@ class EarningsScreen(ResponsiveWidget):
     def _refresh_sessions(self):
         sessions = self.service.list_sessions()
         self._sessions_count = len(sessions)
+        self.sessions_table.setSortingEnabled(False)
         self.sessions_table.setRowCount(len(sessions))
         for row, session in enumerate(sessions):
             target = duration(session["target_seconds"]) if session["target_seconds"] else "—"
@@ -1843,14 +1100,19 @@ class EarningsScreen(ResponsiveWidget):
                 money(session["earned_cents"]), money(session["hourly_cents"]),
             )
             for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if value:
+                item = QTableWidgetItem()
+                item.setData(
+                    Qt.ItemDataRole.DisplayRole,
+                    int(value) if column == 5 else str(value),
+                )
+                if value != "":
                     item.setToolTip(str(value))
                 if column >= 3:
                     item.setTextAlignment(
                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                     )
                 self.sessions_table.setItem(row, column, item)
+        self.sessions_table.setSortingEnabled(True)
         has_sessions = bool(sessions)
         self.sessions_stack.setCurrentIndex(0 if has_sessions else 1)
         self.sessions_stack.setMaximumHeight(16777215 if has_sessions else 210)
@@ -1865,6 +1127,20 @@ class EarningsScreen(ResponsiveWidget):
         self.history_panel.setMaximumHeight(self.history_panel.sizeHint().height() if empty else 16777215)
 
     # --------------------------------------------------------------- entries
+    def _set_date_input_now(self) -> None:
+        if not hasattr(self, "date_input"):
+            return
+        self.date_input.blockSignals(True)
+        self.date_input.setDateTime(datetime.now())
+        self.date_input.blockSignals(False)
+
+    def _on_date_input_edited(self, *_args) -> None:
+        self._date_manually_edited = True
+
+    def _on_sku_text_edited(self, *_args) -> None:
+        if not self._date_manually_edited:
+            self._set_date_input_now()
+
     def _add_entry(self):
         sku = self.sku_input.text().strip()
         if not sku:
@@ -1877,21 +1153,49 @@ class EarningsScreen(ResponsiveWidget):
             if not dialog.exec():
                 return
         try:
+            if not self._date_manually_edited:
+                self._set_date_input_now()
             payout_cents = self.service.get_rate_cents(self.type_input.currentData())
-            self.service.create_entry(
+            entry_id = self.service.create_entry(
                 sku, self.type_input.currentData(), product_name=self.name_input.text(),
                 brand_id=self.brand_input.currentData(), earned_at=self.date_input.dateTime().toPython(),
             )
             self.sku_input.clear()
             self.name_input.clear()
-            self.date_input.setDateTime(datetime.now())
+            self._date_manually_edited = False
+            self._set_date_input_now()
             self.refresh_all()
             self.batch_counter.advance()
             self.add_button.animate_success()
             self.earning_burst.show_amount(payout_cents, self.add_button)
             if self._engagement_settings["sound_enabled"]:
                 self._success_sound.play()
-            InfoBar.success(title="Earning added", content=f"{sku} was added to your earnings.", parent=self, position=InfoBarPosition.TOP, duration=2500)
+            bar = InfoBar.success(
+                title="Earning added",
+                content=f"{sku} was added to your earnings.",
+                parent=self,
+                position=InfoBarPosition.TOP,
+                duration=5000,
+            )
+            undo_button = PushButton("Undo", bar)
+            undo_button.setObjectName("earningsUndoAction")
+
+            def _undo_entry(
+                _checked=False,
+                target_id=entry_id,
+                toast=bar,
+                button=undo_button,
+            ):
+                button.setEnabled(False)
+                try:
+                    self.service.delete_entry(target_id)
+                    self.refresh_all()
+                finally:
+                    toast.close()
+
+            undo_button.clicked.connect(_undo_entry)
+            bar.addWidget(undo_button)
+            self.sku_input.setFocus()
         except Exception as error:
             InfoBar.error(title="Could not add earning", content=str(error), parent=self, position=InfoBarPosition.TOP)
 
@@ -1945,7 +1249,7 @@ class EarningsScreen(ResponsiveWidget):
                 self.service.update_entry(entry["id"], **dialog.values())
                 self.refresh_all()
             except Exception as error:
-                QMessageBox.warning(self, "Could not update earning", str(error))
+                show_fluent_warning(self, "Could not update earning", str(error))
 
     def _bulk_edit_selected_entries(self):
         entries = self._selected_entries()
@@ -1986,13 +1290,21 @@ class EarningsScreen(ResponsiveWidget):
         entry = self._selected_entry()
         if not entry:
             return
-        dialog = MessageBox("Delete earning?", f"Delete {entry['sku']} and {money(entry['payout_cents'])} from your history?", self)
-        dialog.yesButton.setText("Delete")
+        dialog = DestructiveActionDialog(
+            title="Delete earning?",
+            message=f"Delete {entry['sku']} and {money(entry['payout_cents'])} from your history?",
+            action_text="Delete",
+            parent=self,
+            tr_func=self.main.i18n.tr,
+        )
         if dialog.exec():
             self.service.delete_entry(entry["id"])
             self.refresh_all()
 
     # ---------------------------------------------------------------- timer
+    def _sync_topbar_timer(self) -> None:
+        if hasattr(self.main, "sync_topbar_timer"):
+            self.main.sync_topbar_timer()
     def _timer_mode_changed(self):
         self.countdown_row.setVisible(self.timer_mode.currentData() == "countdown")
 
@@ -2119,7 +1431,7 @@ class EarningsScreen(ResponsiveWidget):
             self.session_products.setText(
                 self.main.i18n.tr("earnings.timer.session_products", count=0)
             )
-            self.timer_status.setText("Ready")
+            self.timer_status.setText(self.main.i18n.tr("earnings.timer.status.ready"))
             self.quest_progress.clear()
             self._quest_observed_session_id = None
             self._quest_observed_checkpoints = 0
@@ -2131,6 +1443,7 @@ class EarningsScreen(ResponsiveWidget):
             self.timer_finish.setVisible(False)
             self.timer_reset.setVisible(False)
             self.timer_start.setEnabled(True)
+            self._sync_tick_timer(False)
             return
         session = self.service.get_session(snapshot.id)
         self._render_quest_progress(session["quest_progress"])
@@ -2148,7 +1461,9 @@ class EarningsScreen(ResponsiveWidget):
         shown = snapshot.remaining_seconds if snapshot.mode == "countdown" and not snapshot.allow_overtime else snapshot.elapsed_seconds
         self.timer_display.setText(duration(shown))
         self.timer_status.setText(
-            "Overtime" if snapshot.allow_overtime and snapshot.status == "running" else snapshot.status.title()
+            self.main.i18n.tr("earnings.timer.status.overtime")
+            if snapshot.allow_overtime and snapshot.status == "running"
+            else snapshot.status.title()
         )
         finished_countdown = snapshot.mode == "countdown" and snapshot.remaining_seconds == 0 and not snapshot.allow_overtime
         action_state = "overtime" if finished_countdown else ("paused" if snapshot.status == "paused" else "running")
@@ -2159,8 +1474,16 @@ class EarningsScreen(ResponsiveWidget):
         self.timer_reset.setVisible(True)
         if snapshot.expired and self._last_expired_session != snapshot.id:
             self._last_expired_session = snapshot.id
-            InfoBar.info(title="Countdown complete", content="The timer paused at zero. Finish the session or start overtime.", parent=self, position=InfoBarPosition.TOP, duration=7000)
+            InfoBar.info(
+                title=self.main.i18n.tr("earnings.timer.countdown_done.title"),
+                content=self.main.i18n.tr("earnings.timer.countdown_done.body"),
+                parent=self,
+                position=InfoBarPosition.TOP,
+                duration=7000,
+            )
             self._refresh_sessions()
+            self._sync_topbar_timer()
+        self._sync_tick_timer(snapshot.status == "running")
 
     def _start_or_resume(self):
         snapshot = self.service.timer_snapshot()
@@ -2194,18 +1517,21 @@ class EarningsScreen(ResponsiveWidget):
                 overtime = snapshot.mode == "countdown" and snapshot.remaining_seconds == 0
                 self.service.resume_session(overtime=overtime)
             self._timer_tick()
+            self._sync_topbar_timer()
         except (ActiveSessionError, ValueError) as error:
-            QMessageBox.warning(self, "Timer", str(error))
+            show_fluent_warning(self, "Timer", str(error))
 
     def _pause_timer(self):
         self.service.pause_session()
         self._timer_tick()
         self._refresh_sessions()
+        self._sync_topbar_timer()
 
     def _finish_timer(self):
         finished = self.service.finish_session()
         recap = self.service.session_recap(finished["id"])
         self.refresh_all()
+        self._sync_topbar_timer()
         dialog = SessionRecapDialog(
             recap,
             self,
@@ -2216,11 +1542,17 @@ class EarningsScreen(ResponsiveWidget):
             self._start_or_resume()
 
     def _reset_timer(self):
-        dialog = MessageBox("Discard session?", "The work session will be removed. Linked earnings will remain and be detached.", self)
-        dialog.yesButton.setText("Discard")
+        dialog = DestructiveActionDialog(
+            title="Discard session?",
+            message="The work session will be removed. Linked earnings will remain and be detached.",
+            action_text="Discard",
+            parent=self,
+            tr_func=self.main.i18n.tr,
+        )
         if dialog.exec():
             self.service.reset_session()
             self.refresh_all()
+            self._sync_topbar_timer()
 
     # ---------------------------------------------------------------- goals
     def _create_goal(self):
@@ -2246,7 +1578,7 @@ class EarningsScreen(ResponsiveWidget):
                 )
                 self.refresh_all()
         except Exception as error:
-            QMessageBox.warning(self, "Could not create goal", str(error))
+            show_fluent_warning(self, "Could not create goal", str(error))
 
     def _edit_goal(self):
         goal = self.service.active_goal()
@@ -2299,7 +1631,7 @@ class EarningsScreen(ResponsiveWidget):
                 duration=2500,
             )
         except Exception as error:
-            QMessageBox.warning(
+            show_fluent_warning(
                 self,
                 self.main.i18n.tr("earnings.goal.adjust.failed"),
                 str(error),
@@ -2309,8 +1641,13 @@ class EarningsScreen(ResponsiveWidget):
         goal = self.service.active_goal()
         if not goal:
             return
-        dialog = MessageBox("Archive goal?", "Its current result will be preserved in goal history.", self)
-        dialog.yesButton.setText("Archive")
+        dialog = DestructiveActionDialog(
+            title="Archive goal?",
+            message="Its current result will be preserved in goal history.",
+            action_text="Archive",
+            parent=self,
+            tr_func=self.main.i18n.tr,
+        )
         if dialog.exec():
             self.service.close_goal(goal["id"], status=GoalStatus.ARCHIVED)
             self.refresh_all()
@@ -2344,632 +1681,65 @@ class EarningsScreen(ResponsiveWidget):
             InfoBar.success(title="Earnings added", content=f"Added {count} saved product(s).", parent=self, position=InfoBarPosition.TOP, duration=3500)
             return count
         except Exception as error:
-            QMessageBox.warning(self, "Could not add saved products", str(error))
+            show_fluent_warning(self, "Could not add saved products", str(error))
             return 0
 
     # ---------------------------------------------------------------- export
     def _export(self, filtered: bool):
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
         default = str(Path.home() / "Desktop" / f"earnings_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
         path, _ = QFileDialog.getSaveFileName(self, "Export earnings", default, "Excel workbook (*.xlsx)")
         if not path:
             return
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
-        entries = self._entries if filtered else self.service.list_entries()
-        try:
-            self._build_workbook(path, entries)
-            InfoBar.success(title="Export complete", content=path, parent=self, position=InfoBarPosition.TOP, duration=5000)
-        except Exception as error:
-            InfoBar.error(title="Export failed", content=str(error), parent=self, position=InfoBarPosition.TOP)
+        entries = list(self._entries) if filtered else None
+        self.export_button.setEnabled(False)
+        worker = _EarningsExportWorker(self.service, path, entries, parent=self)
+        self._export_worker = worker
+        worker.succeeded.connect(self._on_export_succeeded)
+        worker.failed.connect(self._on_export_failed)
+        worker.finished.connect(self._on_export_finished)
+        worker.start()
 
-    def _build_workbook(self, path: str, entries: list[dict[str, Any]]):
-        workbook = openpyxl.Workbook()
-        header_fill = PatternFill("solid", fgColor="2B2D42")
-        header_font = Font(color="FFFFFF", bold=True)
-
-        def sheet(name, headers):
-            reuse_blank = (
-                len(workbook.sheetnames) == 1
-                and workbook.active.max_row == 1
-                and workbook.active["A1"].value is None
-            )
-            ws = workbook.active if reuse_blank else workbook.create_sheet()
-            ws.title = name
-            if reuse_blank:
-                for column, header in enumerate(headers, start=1):
-                    ws.cell(1, column, header)
-            else:
-                ws.append(headers)
-            for cell in ws[1]:
-                cell.fill = header_fill
-                cell.font = header_font
-                cell.alignment = Alignment(horizontal="center")
-            ws.freeze_panes = "A2"
-            ws.auto_filter.ref = f"A1:{openpyxl.utils.get_column_letter(len(headers))}1"
-            return ws
-
-        ws = sheet("Earnings", ["Date", "SKU", "Name", "Brand", "Product Type", "Source", "Earning", "Session ID"])
-        for row in entries:
-            ws.append([local_datetime(row["earned_at"]), row["sku"], row.get("product_name") or "", row.get("brand_name") or "",
-                       row["product_type"].title(), row["source"], row["payout_cents"] / 100, row.get("session_id")])
-            ws.cell(ws.max_row, 7).number_format = '€0.00'
-
-        ws_sessions = sheet("Work Sessions", ["Started", "Completed", "Mode", "Status", "Target Hours", "Worked Hours", "Products", "Earned", "Effective €/Hour"])
-        for row in self.service.list_sessions():
-            ws_sessions.append([local_datetime(row["started_at"]), local_datetime(row.get("completed_at")), row["mode"], row["status"],
-                                (row["target_seconds"] or 0) / 3600, row["elapsed_seconds"] / 3600,
-                                row["product_count"], row["earned_cents"] / 100,
-                                row["hourly_cents"] / 100 if row["hourly_cents"] is not None else None])
-            ws_sessions.cell(ws_sessions.max_row, 8).number_format = '€0.00'
-            ws_sessions.cell(ws_sessions.max_row, 9).number_format = '€0.00'
-
-        ws_goals = sheet(
-            "Goal History",
-            [
-                "Title", "Started", "Deadline", "Status", "Target", "Completed",
-                "Final Progress", "Goal-only Adjustments", "Products", "Tracked Hours",
-            ],
+    def _on_export_succeeded(self, path: str) -> None:
+        InfoBar.success(
+            title="Export complete",
+            content=path,
+            parent=self,
+            position=InfoBarPosition.TOP,
+            duration=5000,
         )
-        for row in self.service.list_goals():
-            ws_goals.append([
-                row.get("title") or "", local_datetime(row["started_at"]),
-                row.get("deadline_date"), row["status"], row["target_cents"] / 100,
-                local_datetime(row.get("completed_at")),
-                (row.get("final_earned_cents") or 0) / 100,
-                (row.get("adjustment_cents") or 0) / 100,
-                row.get("final_product_count") or 0,
-                (row.get("final_tracked_seconds") or 0) / 3600,
-            ])
-            ws_goals.cell(ws_goals.max_row, 5).number_format = '€0.00'
-            ws_goals.cell(ws_goals.max_row, 7).number_format = '€0.00'
-            ws_goals.cell(ws_goals.max_row, 8).number_format = '€0.00'
 
-        values = self.service.summary()
-        ws_summary = sheet("Summary", ["Metric", "Value"])
-        ws_summary.append(["Today earnings", values["today_cents"] / 100])
-        ws_summary.append(["This week earnings", values["week_cents"] / 100])
-        ws_summary.append(["All-time earnings", values["all_cents"] / 100])
-        ws_summary.append(["All-time products", values["all_count"]])
-        ws_summary.append(["Tracked hours", values["all_seconds"] / 3600])
-        ws_summary.append(["Timed earnings used for rate", values["timed_cents"] / 100])
-        ws_summary.append(["Untimed earnings excluded", values["untimed_cents"] / 100])
-        ws_summary.append(["Effective €/hour", values["effective_hourly_cents"] / 100 if values["effective_hourly_cents"] is not None else None])
-        projections = self.service.income_projections(
-            effective_hourly_cents=values["effective_hourly_cents"]
+    def _on_export_failed(self, message: str) -> None:
+        InfoBar.error(
+            title="Export failed",
+            content=message,
+            parent=self,
+            position=InfoBarPosition.TOP,
         )
-        ws_summary.append(["Normal workday projection", projections["day_cents"] / 100 if projections["day_cents"] is not None else None])
-        ws_summary.append(["Work-week projection", projections["week_cents"] / 100 if projections["week_cents"] is not None else None])
-        ws_summary.append(["Average-month projection", projections["month_cents"] / 100 if projections["month_cents"] is not None else None])
-        ws_summary.append(["Work-year projection", projections["year_cents"] / 100 if projections["year_cents"] is not None else None])
-        ws_summary.append(["Normal workday hours", projections["day_hours"]])
-        ws_summary.append(["Workdays per week", projections["workdays_per_week"]])
-        for row in range(2, 5):
-            ws_summary.cell(row, 2).number_format = '€0.00'
-        for row in range(7, 12):
-            ws_summary.cell(row, 2).number_format = '€0.00'
-        for ws_current in workbook.worksheets:
-            for column in ws_current.columns:
-                letter = column[0].column_letter
-                ws_current.column_dimensions[letter].width = min(45, max(12, max(len(str(cell.value or "")) for cell in column) + 2))
-        workbook.save(path)
+
+    def _on_export_finished(self) -> None:
+        worker = self._export_worker
+        self._export_worker = None
+        self.export_button.setEnabled(True)
+        if worker is not None:
+            worker.deleteLater()
+
+    def shutdown(self, wait_ms: int = 5000) -> bool:
+        if self._tick_timer.isActive():
+            self._tick_timer.stop()
+        worker = self._export_worker
+        if worker is not None and worker.isRunning():
+            return bool(worker.wait(max(0, int(wait_ms))))
+        return True
 
     def _apply_goal_progress_theme(self) -> None:
-        dark = isDarkTheme()
-        complete = bool(getattr(self, "_goal_is_complete", False))
-        accent = COLORS["lavender_grey" if dark else "space_indigo"]
-        track = (
-            rgba_from_hex(COLORS["lavender_grey"], 0.18)
-            if dark
-            else COLORS["platinum"]
-        )
-        fill = COLORS["success"] if complete else COLORS["lavender_grey"]
-        quest_fill = COLORS["success"] if complete else accent
-        quest_background = "#292D40" if dark else "#F7F6FB"
-        quest_track = rgba_from_hex(accent, 0.18 if dark else 0.12)
-        quest_border = rgba_from_hex(accent, 0.52 if dark else 0.32)
-        primary = get_text_color(dark, "primary")
-        secondary = get_text_color(dark, "secondary")
-        tertiary = get_text_color(dark, "tertiary")
-        status = get_status_text_color("success", dark) if complete else secondary
-        image_surface = get_surface_color(dark, "alternate")
-        image_border = get_subtle_border(dark)
-
-        self.goal_quest_panel.setStyleSheet(f"""
-            QWidget#earningsGoalQuest {{
-                background-color: {quest_background};
-                border: 1px solid {quest_border};
-                border-radius: 12px;
-            }}
-        """)
-        self.goal_quest_details.setStyleSheet(
-            "QWidget#earningsGoalQuestDetails, QWidget#earningsGoalQuestMetrics { "
-            "background: transparent; border: none; }"
-        )
-        image_style = (
-            f"QLabel#earningsGoalImage {{ background-color: {image_surface}; "
-            f"border: 1px solid {image_border}; border-radius: {RADII['md']}px; }}"
-        )
-        self.goal_quest_image.setStyleSheet(image_style)
-        self.goal_image.setStyleSheet(image_style)
-        self.goal_quest_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background-color: {quest_track};
-                border: none;
-                border-radius: {RADII['sm']}px;
-                padding: 0;
-            }}
-            QProgressBar::chunk {{
-                background-color: {quest_fill};
-                border: none;
-                border-radius: {RADII['sm']}px;
-                margin: 0;
-            }}
-        """)
-        self.goal_quest_title.setStyleSheet(
-            f"color: {primary}; font-size: 16px; font-weight: 650; "
-            "background: transparent; border: none;"
-        )
-        self.goal_quest_level.setStyleSheet(
-            f"color: {quest_fill}; background-color: {quest_track}; "
-            "border: none; border-radius: 8px; padding: 4px 9px; font-weight: 600;"
-        )
-        self.goal_quest_value.setStyleSheet(
-            f"color: {primary}; font-size: 15px; font-weight: 600; "
-            "background: transparent; border: none;"
-        )
-        self.goal_quest_percentage.setStyleSheet(
-            f"color: {quest_fill}; font-size: 15px; font-weight: 700; "
-            "background: transparent; border: none;"
-        )
-        self.goal_quest_next.setStyleSheet(
-            f"color: {quest_fill}; font-weight: 600; background: transparent; border: none;"
-        )
-        self.goal_quest_remaining.setStyleSheet(
-            f"color: {secondary}; background: transparent; border: none;"
-        )
-        self.goal_quest_empty.setStyleSheet(
-            f"color: {secondary}; background: transparent; border: none;"
-        )
-
-        self.goal_details.setStyleSheet(
-            "QWidget#earningsGoalDetails, QWidget#earningsGoalPrimary { "
-            "background: transparent; border: none; }"
-        )
-        self.goal_forecast_block.setStyleSheet(
-            "QWidget#earningsGoalForecast { background: transparent; border: none; }"
-        )
-        self.goal_adjustment_block.setStyleSheet(
-            "QWidget#earningsGoalAdjustment { background: transparent; border: none; }"
-        )
-        self.goal_progress.setStyleSheet(f"""
-            QProgressBar {{
-                background-color: {track};
-                border: none;
-                border-radius: {RADII['sm']}px;
-                padding: 0;
-            }}
-            QProgressBar::chunk {{
-                background-color: {fill};
-                border: none;
-                border-radius: {RADII['sm']}px;
-                margin: 0;
-            }}
-        """)
-        self.goal_title.setStyleSheet(
-            f"color: {primary}; font-weight: 600; background: transparent; border: none;"
-        )
-        self.goal_custom_title.setStyleSheet(
-            f"color: {primary}; font-size: 17px; font-weight: 700; "
-            "background: transparent; border: none;"
-        )
-        self.goal_percentage.setStyleSheet(
-            f"color: {primary}; font-weight: 600; background: transparent; border: none;"
-        )
-        self.goal_remaining.setStyleSheet(
-            f"color: {status}; background: transparent; border: none;"
-        )
-        self.goal_adjustment_summary.setStyleSheet(
-            f"color: {tertiary}; background: transparent; border: none;"
-        )
-        self.goal_adjustment_note.setStyleSheet(
-            f"color: {secondary}; background: transparent; border: none;"
-        )
-        self.goal_forecast.setStyleSheet(
-            f"color: {primary}; font-weight: 500; background: transparent; border: none;"
-        )
-        self.goal_forecast_detail.setStyleSheet(
-            f"color: {tertiary}; background: transparent; border: none;"
-        )
-        self.goal_deadline.setStyleSheet(
-            f"color: {secondary}; background: transparent; border: none;"
-        )
+        apply_earnings_goal_theme(self)
 
     def _apply_theme(self):
-        apply_screen_theme(self, "EarningsScreen", scroll=self.scroll, content=self.content)
-        dark = isDarkTheme()
-        canvas = get_surface_color(dark, "canvas")
-        surface = get_surface_color(dark)
-        metric_surface = get_surface_color(dark, "alternate") if dark else surface
-        empty_surface = get_surface_color(dark, "alternate")
-        text = COLORS["text_primary_dark" if dark else "text_primary_light"]
-        muted = COLORS["text_secondary_dark" if dark else "text_secondary_light"]
-        disabled_text = COLORS["text_disabled_dark" if dark else "text_disabled_light"]
-        outline = get_subtle_border(dark)
-        card_border = COMPONENT_COLORS["card"]["border_dark" if dark else "border_light"]
-        secondary_hover = get_subtle_item_hover_bg(dark)
-        danger = COLORS["error_text_dark" if dark else "error_text_light"]
-        accent_colors = get_accent_colors(dark)
-        accent = accent_colors["base"]
-        accent_text = accent_colors["text"]
-        accent_hover = accent_colors["hover"]
-        accent_pressed = accent_colors["pressed"]
-        accent_soft = rgba_from_hex(
-            COLORS["lavender_grey" if dark else "space_indigo"],
-            0.16 if dark else 0.07,
-        )
-        heatmap_levels = get_activity_heatmap_colors(dark)
-        activity_bg = canvas if dark else accent_soft
-        activity_metric_bg = get_surface_color(dark, "alternate") if dark else surface
-        activity_outline = heatmap_levels[1] if dark else outline
-        for metric in self.activity_summary_cards:
-            metric.set_theme_colors(activity_metric_bg, activity_outline)
-        disabled_bg = COLORS["disabled_surface_dark" if dark else "disabled_surface_light"]
-        table_colors = COMPONENT_COLORS["table"]
-        table_bg = table_colors["row_bg_dark" if dark else "row_bg_light"]
-        table_alt = table_colors["row_alt_bg_dark" if dark else "row_alt_bg_light"]
-        table_border = table_colors["border_dark" if dark else "border_light"]
-        table_header = table_colors["header_bg_dark" if dark else "header_bg_light"]
-        table_header_text = table_colors["header_text_dark" if dark else "header_text_light"]
-        self.setStyleSheet(
-            self.styleSheet()
-            + f"""
-            EarningsScreen QWidget#earningsSurface,
-            EarningsScreen QWidget#earningsMetric {{
-                background-color: {surface};
-                border: 1px solid {card_border};
-                border-radius: 12px;
-            }}
-            EarningsScreen QWidget#earningsMetric {{
-                background-color: {metric_surface};
-            }}
-            EarningsScreen QWidget#earningsTargetMetric {{
-                background-color: {empty_surface};
-                border: 1px solid {outline};
-                border-radius: 10px;
-            }}
-            EarningsScreen QWidget#earningsTargetMetric QLabel {{
-                background: transparent;
-                border: none;
-            }}
-            EarningsScreen QLabel#earningsTargetTitle {{
-                color: {disabled_text};
-                font-weight: 600;
-            }}
-            EarningsScreen QLabel#earningsTargetCurrent {{
-                color: {text};
-                font-size: 19px;
-                font-weight: 700;
-            }}
-            EarningsScreen QLabel#earningsTargetTotal {{
-                color: {muted};
-            }}
-            EarningsScreen QLabel#earningsTargetPercentage {{
-                color: {accent};
-                background-color: {accent_soft};
-                border: 1px solid {accent};
-                border-radius: 8px;
-                padding: 2px 7px;
-                font-weight: 700;
-            }}
-            EarningsScreen QProgressBar#earningsTargetProgress {{
-                background-color: {disabled_bg};
-                border: none;
-                border-radius: 4px;
-            }}
-            EarningsScreen QProgressBar#earningsTargetProgress::chunk {{
-                background-color: {accent};
-                border: none;
-                border-radius: 4px;
-            }}
-            EarningsScreen QLabel#earningsStreakBadge {{
-                color: {accent};
-                background-color: {accent_soft};
-                border: 1px solid {accent};
-                border-radius: 9px;
-                padding: 3px 10px;
-                font-weight: 600;
-            }}
-            EarningsScreen QWidget#earningsActivityBlock {{
-                background-color: {activity_bg};
-                border: 1px solid {activity_outline};
-                border-radius: 10px;
-            }}
-            EarningsScreen QWidget#earningsActivityBlock QLabel {{
-                background: transparent;
-                border: none;
-            }}
-            EarningsScreen QLabel#activityHeatmapHeading {{
-                color: {text};
-                font-weight: 650;
-            }}
-            EarningsScreen QLabel#earningsActivityValue {{
-                color: {text};
-                font-size: 20px;
-                font-weight: 700;
-            }}
-            EarningsScreen QLabel#earningsActivityCaption {{
-                color: {muted};
-            }}
-            EarningsScreen PrimaryPushButton#earningsPrimaryAction,
-            EarningsScreen PrimaryPushButton#timerStart {{
-                background-color: {accent};
-                border: 1px solid {accent};
-                color: {accent_text};
-                font-weight: 600;
-                border-radius: 8px;
-            }}
-            EarningsScreen PrimaryPushButton#earningsPrimaryAction:hover,
-            EarningsScreen PrimaryPushButton#timerStart:hover {{
-                background-color: {accent_hover};
-                border-color: {accent_hover};
-            }}
-            EarningsScreen PrimaryPushButton#earningsPrimaryAction:pressed,
-            EarningsScreen PrimaryPushButton#timerStart:pressed {{
-                background-color: {accent_pressed};
-                border-color: {accent_pressed};
-            }}
-            EarningsScreen PrimaryPushButton#earningsPrimaryAction:disabled,
-            EarningsScreen PrimaryPushButton#timerStart:disabled {{
-                background-color: {disabled_bg};
-                border-color: {table_border};
-                color: {muted};
-            }}
-            EarningsScreen PushButton#earningsSecondaryAction {{
-                background: transparent;
-                border: 1px solid {outline};
-                color: {text};
-                border-radius: 7px;
-            }}
-            EarningsScreen PushButton#earningsSecondaryAction:hover {{
-                background-color: {secondary_hover};
-                border-color: {accent};
-            }}
-            EarningsScreen PushButton#earningsHeaderAction {{
-                background-color: {accent_soft};
-                border: 1px solid {accent};
-                color: {accent};
-                border-radius: 7px;
-            }}
-            EarningsScreen PushButton#earningsHeaderAction:hover {{
-                background-color: {accent};
-                border-color: {accent};
-                color: {accent_text};
-            }}
-            EarningsScreen PushButton#earningsDangerAction {{
-                background: transparent;
-                border: 1px solid {outline};
-                color: {danger};
-            }}
-            EarningsScreen PushButton#earningsDangerAction:hover {{
-                background-color: {'#442A32' if dark else '#FFF1F0'};
-                border-color: {danger};
-            }}
-            EarningsScreen PushButton#timerSecondary {{
-                background: transparent;
-                border: 1px solid {outline};
-                border-radius: 7px;
-            }}
-            EarningsScreen PushButton#timerSecondary:hover {{
-                background-color: {secondary_hover};
-                border-color: {accent};
-            }}
-            EarningsScreen QWidget#earningsEmptyState {{
-                background-color: {empty_surface};
-                border: 1px solid {card_border};
-                border-radius: 10px;
-            }}
-            EarningsScreen QTabWidget#earningsHistoryTabs::pane {{
-                border: 1px solid {table_border};
-                border-radius: 8px;
-                background-color: {table_bg};
-                top: -1px;
-            }}
-            EarningsScreen QTabWidget#earningsHistoryTabs QTabBar::tab {{
-                background-color: transparent;
-                color: {muted};
-                border: none;
-                border-bottom: 2px solid transparent;
-                padding: 8px 14px;
-                margin-right: 2px;
-            }}
-            EarningsScreen QTabWidget#earningsHistoryTabs QTabBar::tab:hover {{
-                background-color: {accent_soft};
-                color: {text};
-            }}
-            EarningsScreen QTabWidget#earningsHistoryTabs QTabBar::tab:selected {{
-                background-color: {table_bg};
-                color: {accent};
-                border-bottom: 2px solid {accent};
-                font-weight: 600;
-            }}
-            EarningsScreen QTableWidget {{
-                background-color: {table_bg};
-                alternate-background-color: {table_alt};
-                color: {text};
-                border: none;
-                border-radius: 8px;
-                gridline-color: transparent;
-                selection-background-color: {get_selection_bg(dark)};
-                selection-color: {text};
-            }}
-            EarningsScreen QTableWidget::viewport {{
-                background-color: {table_bg};
-                border-radius: 8px;
-            }}
-            EarningsScreen QTableWidget::item {{
-                border: none;
-                border-bottom: 1px solid {table_border};
-                padding: 7px 10px;
-            }}
-            EarningsScreen QTableWidget::item:hover {{
-                background-color: {secondary_hover};
-            }}
-            EarningsScreen QTableWidget::item:selected {{
-                background-color: {get_selection_bg(dark)};
-                color: {text};
-            }}
-            EarningsScreen QHeaderView::section {{
-                background-color: {table_header};
-                color: {table_header_text};
-                border: none;
-                border-right: 1px solid {outline};
-                padding: 10px 12px;
-                font-weight: 600;
-            }}
-            EarningsScreen QTableCornerButton::section {{
-                background-color: {table_header};
-                border: none;
-            }}
-            """
-        )
-        self.content.setStyleSheet(f"background-color: {canvas};")
-        self.scroll.setStyleSheet(
-            f"QScrollArea {{ border: none; background-color: {canvas}; }} "
-            f"QScrollArea QWidget#qt_scrollarea_viewport {{ background-color: {canvas}; }}"
-        )
-        self.section_tabs.setStyleSheet(f"""
-            QTabBar {{ background: transparent; border: none; }}
-            QTabBar::tab {{
-                background: transparent;
-                color: {muted};
-                border: none;
-                border-bottom: 3px solid transparent;
-                padding: 9px 20px 8px 20px;
-                margin-right: 4px;
-                font-weight: 500;
-            }}
-            QTabBar::tab:hover {{ background-color: {secondary_hover}; color: {text}; }}
-            QTabBar::tab:selected {{
-                background-color: {accent_soft};
-                color: {accent};
-                border-bottom: 3px solid {accent};
-                font-weight: 600;
-            }}
-        """)
-        surface_style = f"""
-            QWidget#earningsSurface {{
-                background-color: {surface};
-                border: 1px solid {card_border};
-                border-radius: 12px;
-            }}
-        """
-        metric_style = f"""
-            QWidget#earningsMetric {{
-                background-color: {metric_surface};
-                border: 1px solid {card_border};
-                border-radius: 12px;
-            }}
-        """
-        for widget in self.findChildren(QWidget, "earningsSurface"):
-            widget.setStyleSheet(surface_style)
-        for widget in self.findChildren(QWidget, "earningsMetric"):
-            widget.setStyleSheet(metric_style)
-        for widget in self.findChildren(QWidget, "earningsField"):
-            widget.setStyleSheet("QWidget#earningsField { background: transparent; border: none; }")
-        for widget in self.findChildren(QWidget, "earningsEmptyState"):
-            widget.setStyleSheet(
-                f"QWidget#earningsEmptyState {{ background-color: {empty_surface}; border: 1px solid {card_border}; border-radius: 10px; }}"
-            )
-        self.session_earnings.setStyleSheet(
-            f"color: {COLORS['success_text_dark' if dark else 'success_text_light']}; "
-            "font-size: 15px; font-weight: 700; background: transparent; border: none;"
-        )
-
-        primary_push_style = f"""
-            PrimaryPushButton {{
-                background-color: {accent};
-                border: 1px solid {accent};
-                border-radius: 8px;
-                color: {accent_text};
-                font-weight: 600;
-                padding-left: 16px;
-                padding-right: 16px;
-            }}
-            PrimaryPushButton:hover {{ background-color: {accent_hover}; border-color: {accent_hover}; }}
-            PrimaryPushButton:pressed {{ background-color: {accent_pressed}; border-color: {accent_pressed}; }}
-            PrimaryPushButton:disabled {{ background-color: {disabled_bg}; border-color: {table_border}; color: {disabled_text}; }}
-        """
-        for button in (
-            self.add_button,
-            self.goal_create,
-            self.goal_quest_create,
-            self.analytics_empty_add,
-            self.entries_empty_add,
-            self.sessions_empty_add,
-            self.timer_start,
-            self.timer_pause,
-        ):
-            button.setStyleSheet(primary_push_style)
-        secondary_style = f"""
-            PushButton {{ background: transparent; border: 1px solid {outline}; border-radius: 7px; color: {text}; padding-left: 12px; padding-right: 12px; }}
-            PushButton:hover {{ background-color: {secondary_hover}; border-color: {accent}; }}
-        """
-        for button in (
-            self.goal_edit,
-            self.goal_adjust,
-            self.goal_archive,
-            self.goal_quest_adjust,
-            self.goal_quest_view,
-            self.clear_filters_button,
-            self.edit_entry_button,
-            self.bulk_edit_button,
-            self.bulk_add_button,
-            self.timer_finish,
-        ):
-            button.setStyleSheet(secondary_style)
-        danger_style = f"""
-            PushButton {{ background: transparent; border: 1px solid {outline}; border-radius: 7px; color: {danger}; padding-left: 12px; padding-right: 12px; }}
-            PushButton:hover {{ background-color: {'#442A32' if dark else '#FFF1F0'}; border-color: {danger}; }}
-        """
-        self.delete_entry_button.setStyleSheet(danger_style)
-        self.timer_reset.setStyleSheet(danger_style)
-        header_style = f"""
-            PushButton {{ background-color: {accent_soft}; border: 1px solid {accent}; border-radius: 7px; color: {accent}; padding-left: 12px; padding-right: 12px; }}
-            PushButton:hover {{ background-color: {accent}; border-color: {accent}; color: {accent_text}; }}
-        """
-        for button in (self.brands_button, self.settings_button, self.export_button):
-            button.setStyleSheet(header_style)
-        apply_earnings_datetime_theme(self.date_input)
-        quest_surface = "#222C2A" if dark else "#F3FAF7"
-        quest_border = "#355C52" if dark else "#B8DFD0"
-        quest_track = "#303748" if dark else "#DDE6E2"
-        quest_fill = COLORS["success"]
-        self.quest_progress.setStyleSheet(
-            f"""
-            QWidget#earningsQuestProgress {{
-                background-color: {quest_surface};
-                border: 1px solid {quest_border};
-                border-radius: 9px;
-            }}
-            QWidget#earningsQuestProgress QLabel {{
-                background: transparent;
-                border: none;
-            }}
-            QWidget#earningsQuestProgress QProgressBar {{
-                background-color: {quest_track};
-                border: none;
-                border-radius: 6px;
-            }}
-            QWidget#earningsQuestProgress QProgressBar::chunk {{
-                background-color: {quest_fill};
-                border: none;
-                border-radius: 6px;
-            }}
-            """
-        )
-        self._apply_goal_progress_theme()
-        self.chart.update()
-        enforce_transparent_labels(self)
+        apply_earnings_theme(self)
 
     def retranslate_ui(self):
         tr = self.main.i18n.tr
@@ -2984,10 +1754,8 @@ class EarningsScreen(ResponsiveWidget):
         self.metric_week.title.setText(tr("earnings.metric.week"))
         self.metric_all.title.setText(tr("earnings.metric.all"))
         self.metric_rate.title.setText(tr("earnings.metric.rate"))
-        self.analytics_total.title.setText(tr("earnings.metric.total_earnings"))
         self.analytics_products.title.setText(tr("earnings.metric.products"))
         self.analytics_hours.title.setText(tr("earnings.metric.hours"))
-        self.analytics_rate.title.setText(tr("earnings.metric.rate"))
         self.entry_heading.setText(tr("earnings.add.title"))
         self.add_button.setText(tr("earnings.add.action"))
         self.bulk_add_button.setText(tr("earnings.bulk_add.action"))
@@ -3054,4 +1822,5 @@ class EarningsScreen(ResponsiveWidget):
         self._update_history_actions()
         self._refresh_projections()
         self._refresh_goal()
+        self._refresh_recent()
         self._timer_tick()

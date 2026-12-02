@@ -121,9 +121,8 @@ class _DownloadQueue:
                 self.total, f"[Orbea browser {number}] {message}")
 
     def work(self, number):
-        from .service import OrbeaAutomationService
         from .website import OrbeaWebsiteClient
-        child = OrbeaAutomationService(None, image_driver_factory=self.service.image_driver_factory,
+        child = type(self.service)(None, image_driver_factory=self.service.image_driver_factory,
             photo_service_factory=self.service.photo_service_factory,
             website_client_factory=self.service.website_client_factory)
         child._public_profile_slot = number

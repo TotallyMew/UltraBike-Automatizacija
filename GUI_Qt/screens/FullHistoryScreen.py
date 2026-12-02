@@ -4,7 +4,7 @@ Searchable, sortable records with upload-result export
 """
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QTableWidget, QTableWidgetItem,
     QHeaderView, QFileDialog, QAbstractItemView
 )
 from PySide6.QtCore import Qt, QUrl, Signal, QEvent, QObject
@@ -17,12 +17,16 @@ from qfluentwidgets import (
 from datetime import datetime, timedelta
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
+from Managers.HistoryRepository import HistoryRepository
 from Utilities.UploadResultsReport import add_upload_results, history_upload_row
+from GUI_Qt.earnings.widgets import MetricCard
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
 from GUI_Qt.widgets import enable_table_copy
+from GUI_Qt.widgets.EmptyStateWidget import TableEmptyStack, bind_debounced_search
+from GUI_Qt.widgets.workspace import WorkspaceColumns, bind_text, card as workspace_card, heading
 from GUI_Qt.styles.theme_config import (
     COLORS, FONTS, RADII, SPACING, SIZES, rgba_from_hex,
-    get_status_text_color, get_text_color,
+    get_status_text_color, get_subtle_border, get_surface_color, get_text_color,
 )
 from GUI_Qt.styles.theme_config import COMPONENT_COLORS, PADDINGS, get_selection_bg
 from GUI_Qt.styles.screen_theme import (
@@ -73,10 +77,12 @@ class FullHistoryScreen(ResponsiveWidget):
     def __init__(self, main_window, parent=None):
         super().__init__(parent)
         self.main = main_window
+        self.repo = HistoryRepository(main_window.db) if getattr(main_window, "db", None) is not None else None
         self._FILTER_ALL = "__all__"
         self.all_history = []
         self.filtered_history = []
-        self._sort_column = 10  # processed_at column (descending by default)
+        self._summary_stats = None
+        self._sort_column = 0  # processed_at column (descending by default)
         self._sort_order = Qt.SortOrder.DescendingOrder
 
         self._init_ui()
@@ -117,6 +123,15 @@ class FullHistoryScreen(ResponsiveWidget):
 
         layout.addLayout(header_layout)
 
+        # === KPI METRICS ===
+        metrics = QGridLayout()
+        metrics.setSpacing(16)
+        self._upload_metrics = [MetricCard("") for _ in range(4)]
+        for index, widget in enumerate(self._upload_metrics):
+            metrics.addWidget(widget, 0, index)
+            metrics.setColumnStretch(index, 1)
+        layout.addLayout(metrics)
+
         # === SEARCH & FILTERS CARD ===
         self.filter_card = CardWidget()
         self.filter_card.setBorderRadius(RADII['md'])
@@ -124,70 +139,64 @@ class FullHistoryScreen(ResponsiveWidget):
         filter_layout.setContentsMargins(*CARD_MARGINS)
         filter_layout.setSpacing(CARD_SPACING)
 
-        # Search bar
-        search_layout = QHBoxLayout()
-        search_layout.setSpacing(SPACING['md'])
-
         self.search_label = BodyLabel("")
-        self.search_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self.search_label.setProperty("tone", "secondary")
 
         self.search_input = LineEdit()
-        self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self._on_search_changed)
-
-        search_layout.addWidget(self.search_label)
-        search_layout.addWidget(self.search_input, 1)
-
-        filter_layout.addLayout(search_layout)
-
-        # Filters row (keep controls readable; actions in separate row)
-        filters_row = QHBoxLayout()
-        filters_row.setSpacing(SPACING['md'])
+        bind_debounced_search(
+            self.search_input,
+            self._apply_filters,
+            delay_ms=200,
+            enable_clear_button=True,
+        )
 
         # Brand filter
         self.brand_label = BodyLabel("")
-        self.brand_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self.brand_label.setProperty("tone", "secondary")
         self.brand_filter = ComboBox()
-        self.brand_filter.setMinimumWidth(SIZES['filter_min_width'])
+        self.brand_filter.setMinimumWidth(0)
         self.brand_filter.currentTextChanged.connect(self._apply_filters)
 
         # Status filter
         self.status_label = BodyLabel("")
-        self.status_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self.status_label.setProperty("tone", "secondary")
         self.status_filter = ComboBox()
-        self.status_filter.setMinimumWidth(SIZES['field_min_width_sm'])
+        self.status_filter.setMinimumWidth(0)
         self.status_filter.currentTextChanged.connect(self._apply_filters)
 
         # Type filter
         self.type_label = BodyLabel("")
-        self.type_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self.type_label.setProperty("tone", "secondary")
         self.type_filter = ComboBox()
-        self.type_filter.setMinimumWidth(SIZES['filter_min_width'])
+        self.type_filter.setMinimumWidth(0)
         self.type_filter.currentTextChanged.connect(self._apply_filters)
 
         # Date range filter
         self.date_label = BodyLabel("")
-        self.date_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        self.date_label.setProperty("tone", "secondary")
         self.date_filter = ComboBox()
-        self.date_filter.setMinimumWidth(SIZES['filter_min_width'])
+        self.date_filter.setMinimumWidth(0)
         self.date_filter.currentTextChanged.connect(self._apply_filters)
 
-        filters_row.addWidget(self.brand_label)
-        filters_row.addWidget(self.brand_filter)
-        filters_row.addWidget(self.status_label)
-        filters_row.addWidget(self.status_filter)
-        filters_row.addWidget(self.type_label)
-        filters_row.addWidget(self.type_filter)
-        filters_row.addWidget(self.date_label)
-        filters_row.addWidget(self.date_filter)
-        filters_row.addStretch()
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(16)
+        fields.setVerticalSpacing(8)
+        fields.addWidget(self.search_label, 0, 0)
+        fields.addWidget(self.search_input, 1, 0, 1, 4)
+        for column, (label, control) in enumerate((
+            (self.brand_label, self.brand_filter),
+            (self.status_label, self.status_filter),
+            (self.type_label, self.type_filter),
+            (self.date_label, self.date_filter),
+        )):
+            fields.addWidget(label, 2, column)
+            fields.addWidget(control, 3, column)
+            fields.setColumnStretch(column, 1)
+        filter_layout.addLayout(fields)
 
-        filter_layout.addLayout(filters_row)
-
-        # Action buttons row
-        actions_row = QHBoxLayout()
-        actions_row.setSpacing(SPACING['md'])
-        actions_row.addStretch()
+        # Results count & action buttons
+        self.results_label = BodyLabel("")
+        self.results_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'tertiary')}; font-size: {FONTS['size_caption']};")
 
         self.refresh_btn = TransparentToolButton(FluentIcon.SYNC, self)
         self.refresh_btn.clicked.connect(self.refresh_history)
@@ -200,24 +209,26 @@ class FullHistoryScreen(ResponsiveWidget):
         self.export_btn.setIcon(FluentIcon.DOCUMENT.icon())
         self.export_btn.clicked.connect(self._export_to_excel)
 
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(SPACING['md'])
+        actions_row.addWidget(self.results_label)
+        actions_row.addStretch()
         actions_row.addWidget(self.refresh_btn)
         actions_row.addWidget(self.clear_filters_btn)
         actions_row.addWidget(self.export_btn)
         filter_layout.addLayout(actions_row)
 
-        # Results count
-        self.results_label = BodyLabel("")
-        self.results_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'tertiary')}; font-size: {FONTS['size_caption']};")
-        filter_layout.addWidget(self.results_label)
-
         layout.addWidget(self.filter_card)
 
-        # === TABLE ===
+        # === WORKSPACE (TABLE + DETAILS) ===
+        self._workspace = WorkspaceColumns()
+        layout.addWidget(self._workspace, 1)
+
+        table_card, table_box = workspace_card()
         self.table = QTableWidget()
-        self.table.setColumnCount(12)
+        self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels([
-            "#", "Type", "Brand", "Product Code", "Status", "Duration",
-            "Features", "Images", "Error", "Failed Stage", "URL/Code", "Processed At"
+            "Processed At", "Brand", "Product Code", "Status", "Duration"
         ])
 
         # Table appearance
@@ -225,6 +236,7 @@ class FullHistoryScreen(ResponsiveWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(True)
+        self.table.setMinimumHeight(400)
         enable_table_copy(self.table)
         # Smooth scrolling (avoid snapping to grid/rows)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -236,43 +248,42 @@ class FullHistoryScreen(ResponsiveWidget):
             pass
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        # Don't stretch the last column; we'll stretch the Error column instead
         header.setStretchLastSection(False)
+        header.setMinimumSectionSize(60)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
 
-        # Column widths/resizing
-        self.table.setColumnWidth(0, 50)    # #
-        self.table.setColumnWidth(1, 140)   # Type
-        self.table.setColumnWidth(2, 120)   # Brand
-        self.table.setColumnWidth(3, 170)   # Product Code
-        self.table.setColumnWidth(4, 110)   # Status
-        self.table.setColumnWidth(5, 90)    # Duration
-        self.table.setColumnWidth(6, 80)    # Features
-        self.table.setColumnWidth(7, 80)    # Images
-        self.table.setColumnWidth(9, 140)   # Failed Stage
-        self.table.setColumnWidth(10, 190)  # URL/Code
-        self.table.setColumnWidth(11, 160)  # Processed At
-
-        # Make Error take remaining space so it's visible without horizontal scrolling
-        header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
-        header.setMinimumSectionSize(60)
-
-        # Ensure column sizing is applied consistently (Qt/QFluent can repolish headers)
         self._apply_column_sizing()
 
-        # Connect double-click to open URL
+        # Connect interactions
         self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
+        self.table.itemSelectionChanged.connect(self._update_upload_details)
+
+        self._table_stack = TableEmptyStack(
+            self.table,
+            "No upload history yet",
+            "Completed uploads and batch runs will appear here.",
+            icon=FluentIcon.HISTORY,
+            parent=table_card,
+        )
+        table_box.addWidget(self._table_stack)
+        self._workspace.main_layout.addWidget(table_card)
+
+        details, detail_box = workspace_card()
+        detail_box.addWidget(heading(self.main, "layout.selected_upload"))
+        self._upload_details = BodyLabel()
+        self._upload_details.setWordWrap(True)
+        self._open_upload = bind_text(PushButton(), self.main, "layout.open_pimbo")
+        self._open_upload.setEnabled(False)
+        self._open_upload.clicked.connect(self._open_selected_record)
+        detail_box.addWidget(self._upload_details)
+        detail_box.addWidget(self._open_upload)
+        self._workspace.side_layout.addWidget(details)
+        self._workspace.side_layout.addStretch()
 
         # Apply theme-aware styling
         self._apply_table_theme()
-
-        # Apply consistent screen theme (background + label transparency)
         self._apply_theme()
-
-        layout.addWidget(self.table, 1)
-
-        # Apply theme
         apply_screen_theme(
             self,
             "FullHistoryScreen",
@@ -280,11 +291,13 @@ class FullHistoryScreen(ResponsiveWidget):
             content=self.content_widget
         )
 
-        from GUI_Qt.layouts.records import arrange_history
-        arrange_history(self)
-
-        # Populate filters
+        # Populate filters and initial empty selection details
         self._populate_filters()
+        self._update_upload_details()
+
+    def on_activated(self):
+        """Refresh history when navigating to this screen."""
+        self.refresh_history()
 
     def showEvent(self, event):  # noqa: N802 (Qt naming)
         # Re-apply after Qt/QFluent polishes widgets (can reset scrollbars)
@@ -293,48 +306,21 @@ class FullHistoryScreen(ResponsiveWidget):
             self._apply_column_sizing()
         except Exception:
             pass
-        self.refresh_history()
         super().showEvent(event)
 
     def _apply_column_sizing(self) -> None:
-        if hasattr(self, "_workspace"):
-            self.table.horizontalHeader().setSectionResizeMode(11, QHeaderView.ResizeMode.Stretch)
-            return
-        """Size columns so key fields aren't half-hidden until horizontal scrolling."""
+        """Size visible columns cleanly without horizontal scrolling."""
         try:
             header = self.table.horizontalHeader()
-
-            # Keep last column normal; Error takes remaining width
             header.setStretchLastSection(False)
             header.setMinimumSectionSize(60)
-            header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-            header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
-
-            # Auto-fit compact columns (do NOT auto-fit Error/URL/Product Code)
-            auto_cols = (0, 2, 4, 5, 6, 7, 9, 11)
-            for col in auto_cols:
-                self.table.resizeColumnToContents(col)
-
-            # Clamp to reasonable minimums so columns don't get too tight
-            min_widths = {
-                0: 50,   # #
-                2: 110,  # Brand
-                4: 100,  # Status
-                5: 90,   # Duration
-                6: 80,   # Features
-                7: 80,   # Images
-                9: 130,  # Failed Stage
-                11: 160, # Processed At
-            }
-            for col, min_w in min_widths.items():
-                current = self.table.columnWidth(col)
-                if current < min_w:
-                    self.table.setColumnWidth(col, min_w)
-
-            # Keep these stable/predictable
-            self.table.setColumnWidth(1, 140)   # Type
-            self.table.setColumnWidth(3, 170)   # Product Code
-            self.table.setColumnWidth(10, 220)  # URL/Code
+            for col in (0, 1, 3, 4):
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            self.table.setColumnWidth(0, 155)  # Processed At
+            self.table.setColumnWidth(1, 115)  # Brand
+            self.table.setColumnWidth(3, 140)  # Status
+            self.table.setColumnWidth(4, 85)   # Duration
         except Exception:
             return
 
@@ -379,15 +365,6 @@ class FullHistoryScreen(ResponsiveWidget):
             QTableWidget::item {{
                 padding: {PADDINGS['table_cell']};
                 border: none;
-            }}
-            QTableWidget::item:focus {{
-                outline: none;
-            }}
-            QTableWidget:focus {{
-                outline: none;
-            }}
-            QTableView::item:focus, QAbstractItemView::item:focus {{
-                outline: none;
             }}
             QTableWidget::item:selected {{
                 background-color: {selection_bg};
@@ -555,10 +532,10 @@ class FullHistoryScreen(ResponsiveWidget):
         apply_screen_theme(self, "FullHistoryScreen", transparent_labels=True)
         enforce_transparent_labels(self)
 
-        # Subtle card tint for the detailed history page
+        # Consistent card surface styling
         is_dark = isDarkTheme()
-        card_bg = rgba_from_hex(COLORS['text_white'], 0.03) if is_dark else rgba_from_hex(COLORS['space_indigo'], 0.03)
-        card_border = COLORS['border_dark'] if is_dark else COLORS['border_light']
+        card_bg = get_surface_color(is_dark, 'surface')
+        card_border = get_subtle_border(is_dark)
         try:
             if getattr(self, 'filter_card', None) is not None:
                 self.filter_card.setStyleSheet(f"""
@@ -566,102 +543,200 @@ class FullHistoryScreen(ResponsiveWidget):
                     border: 1px solid {card_border};
                     border-radius: {RADII['md']}px;
                 """)
+            metric_style = (
+                f"#earningsMetric {{ background: {get_surface_color(is_dark, 'surface')}; "
+                f"border: 1px solid {get_subtle_border(is_dark)}; border-radius: 8px; }}"
+            )
+            for widget in getattr(self, "_upload_metrics", ()):
+                widget.setStyleSheet(metric_style)
         except Exception:
             pass
 
     def _populate_filters(self):
-        """Populate filter dropdowns"""
+        """Populate filter dropdowns while preserving current selections."""
+        tr = self.main.i18n.tr
+        combos = (self.brand_filter, self.status_filter, self.type_filter, self.date_filter)
+        selected = [combo.currentData() for combo in combos]
+        for combo in combos:
+            combo.blockSignals(True)
+
         # Brand filter
         self.brand_filter.clear()
-        self.brand_filter.addItem("All Brands", self._FILTER_ALL)
-        for brand in ["KROSS", "Pinarello", "Basso", "Factor", "TREK", "Rondo", "Octane", "Rascal", "Lee Cougan"]:
-            self.brand_filter.addItem(brand, brand)
+        self.brand_filter.addItem(tr("history.filter.all_brands"), userData=self._FILTER_ALL)
+        for brand in ["KROSS", "Orbea", "Pinarello", "Basso", "Factor", "TREK", "Rondo", "Octane", "Rascal", "Lee Cougan"]:
+            self.brand_filter.addItem(brand, userData=brand)
 
         # Status filter
         self.status_filter.clear()
-        self.status_filter.addItem("All Statuses", self._FILTER_ALL)
-        self.status_filter.addItem("✓ Success", "success")
-        self.status_filter.addItem("✓ Saved manually", "saved_manually")
-        self.status_filter.addItem("◷ Ready for review", "ready_for_review")
-        self.status_filter.addItem("— Blocked non-Draft", "blocked_non_draft")
-        self.status_filter.addItem("— Discarded", "discarded")
-        self.status_filter.addItem("✗ Failed", "failed")
+        self.status_filter.addItem(tr("history.filter.all_statuses"), userData=self._FILTER_ALL)
+        self.status_filter.addItem(tr("history.filter.status.success"), userData="success")
+        self.status_filter.addItem(tr("history.filter.status.saved_manually"), userData="saved_manually")
+        self.status_filter.addItem(tr("history.filter.status.ready_for_review"), userData="ready_for_review")
+        self.status_filter.addItem(tr("history.filter.status.blocked_non_draft"), userData="blocked_non_draft")
+        self.status_filter.addItem(tr("history.filter.status.discarded"), userData="discarded")
+        self.status_filter.addItem(tr("history.filter.status.failed"), userData="failed")
 
         # Type filter
         self.type_filter.clear()
-        self.type_filter.addItem("All Types", self._FILTER_ALL)
-        self.type_filter.addItem("Regular Uploads", "regular")
-        self.type_filter.addItem("Batch Uploads", "batch_upload")
-        self.type_filter.addItem("Batch Descriptions", "batch_desc")
-        self.type_filter.addItem("Batch Titles", "batch_titles")
+        self.type_filter.addItem(tr("history.filter.all_types"), userData=self._FILTER_ALL)
+        self.type_filter.addItem(tr("history.filter.type.regular"), userData="regular")
+        self.type_filter.addItem(tr("history.filter.type.batch_upload"), userData="batch_upload")
+        self.type_filter.addItem(tr("history.filter.type.batch_desc"), userData="batch_desc")
+        self.type_filter.addItem(tr("history.filter.type.batch_titles"), userData="batch_titles")
 
         # Date filter
         self.date_filter.clear()
-        self.date_filter.addItem("All Time", self._FILTER_ALL)
-        self.date_filter.addItem("Today", "today")
-        self.date_filter.addItem("Last 7 Days", "last_7")
-        self.date_filter.addItem("Last 30 Days", "last_30")
-        self.date_filter.addItem("Last 90 Days", "last_90")
+        self.date_filter.addItem(tr("history.filter.all_time"), userData=self._FILTER_ALL)
+        self.date_filter.addItem(tr("history.filter.today"), userData="today")
+        self.date_filter.addItem(tr("history.filter.last_7"), userData="last_7")
+        self.date_filter.addItem(tr("history.filter.last_30"), userData="last_30")
+        self.date_filter.addItem(tr("history.filter.last_90"), userData="last_90")
+
+        for combo, prev in zip(combos, selected):
+            if prev is not None:
+                idx = combo.findData(prev)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+    def _selected_record(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        item = self.table.item(row, 2) or self.table.item(row, 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _update_upload_details(self):
+        record = self._selected_record()
+        url = str(record.get("url_or_code") or "") if record else ""
+        self._open_upload.setEnabled(bool(record and url.startswith(("http://", "https://"))))
+        if not record:
+            self._upload_details.setText(self.main.i18n.tr("layout.select_upload"))
+            return
+        parts = [f"{record.get('brand') or ''} · {record.get('product_code') or ''}"]
+        tr = self.main.i18n.tr
+        detail_fields = (
+            (tr("history.detail.status"), "status"),
+            (tr("history.detail.failed_stage"), "failed_stage"),
+            (tr("history.detail.error"), "error_message"),
+            (tr("history.detail.images"), "images_uploaded"),
+            (tr("history.detail.features"), "features_uploaded"),
+            (tr("history.detail.url"), "url_or_code"),
+        )
+        for label, field in detail_fields:
+            value = record.get(field)
+            if value not in (None, ""):
+                parts.append(f"{label}: {value}")
+        self._upload_details.setText("\n\n".join(parts))
+
+    def _open_selected_record(self):
+        record = self._selected_record()
+        url = str(record.get("url_or_code") or "") if record else ""
+        if record and url.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _refresh_upload_metrics(self):
+        if self._summary_stats is not None:
+            count = self._summary_stats["total"]
+            success = self._summary_stats["success_count"]
+            today = self._summary_stats["today_count"]
+            avg_duration = self._summary_stats["avg_duration_seconds"]
+        else:
+            rows = self.all_history
+            count = len(rows)
+            success = sum(r["status"] in ("success", "saved_manually") for r in rows)
+            today_prefix = datetime.now().strftime("%Y-%m-%d")
+            today = sum(str(r["processed_at"] or "").startswith(today_prefix) for r in rows)
+            durations = [float(r["duration_seconds"]) for r in rows if r["duration_seconds"] is not None]
+            avg_duration = (sum(durations) / len(durations)) if durations else None
+
+        values = (
+            str(count),
+            f"{success / count * 100:.0f}%" if count else "—",
+            str(today),
+            f"{avg_duration:.1f}s" if avg_duration is not None else "—",
+        )
+        for widget, key, value in zip(
+            self._upload_metrics,
+            ("layout.upload.total", "layout.upload.success_rate", "layout.upload.today", "layout.upload.duration"),
+            values,
+        ):
+            widget.title.setText(self.main.i18n.tr(key))
+            widget.value.setText(value)
 
     def refresh_history(self):
-        """Load all history from database"""
-        cursor = self.main.db.conn.cursor()
-
-        query = """
-             SELECT brand, product_code, url_or_code, status, duration_seconds,
-                 features_uploaded, images_uploaded, error_message,
-                 failed_stage, batch_id, details_json, processed_at
-            FROM processing_history
-            ORDER BY processed_at DESC
-        """
-
-        self.all_history = cursor.execute(query).fetchall()
+        """Load recent history and summary stats via HistoryRepository."""
+        if self.repo is not None:
+            self.all_history = self.repo.list_history(limit=500)
+            self._summary_stats = self.repo.summary_stats()
+        else:
+            self.all_history = []
+            self._summary_stats = None
         self._refresh_upload_metrics()
         self._apply_filters()
 
     def _apply_filters(self):
-        """Apply all filters and search"""
-        filtered = self.all_history
-
-        # Brand filter
+        """Apply all filters and search via HistoryRepository."""
         brand = self.brand_filter.currentData()
-        if brand and brand != self._FILTER_ALL:
-            filtered = [r for r in filtered if r['brand'].upper() == brand.upper()]
-
-        # Status filter
         status = self.status_filter.currentData()
-        if status and status != self._FILTER_ALL:
-            filtered = [r for r in filtered if r['status'] == status]
-
-        # Type filter
         record_type = self.type_filter.currentData()
-        if record_type and record_type != self._FILTER_ALL:
-            filtered = [r for r in filtered if self._record_type(r['batch_id']) == record_type]
-
-        # Date filter
         date_range = self.date_filter.currentData()
-        if date_range and date_range != self._FILTER_ALL:
-            now = datetime.now()
-            if date_range == "today":
-                threshold = now.strftime('%Y-%m-%d')
-                filtered = [r for r in filtered if r['processed_at'] and r['processed_at'].startswith(threshold)]
-            elif date_range.startswith("last_"):
-                days = int(date_range.split("_")[1])
-                threshold = (now - timedelta(days=days)).strftime('%Y-%m-%d')
-                filtered = [r for r in filtered if r['processed_at'] and r['processed_at'] >= threshold]
+        search_text = self.search_input.text().strip()
 
-        # Search filter
-        search_text = self.search_input.text().strip().lower()
-        if search_text:
-            filtered = [
-                r for r in filtered
-                if (search_text in str(r['brand']).lower() or
-                    search_text in str(r['product_code']).lower() or
-                    (r['error_message'] and search_text in str(r['error_message']).lower()))
-            ]
+        brand_arg = brand if (brand and brand != self._FILTER_ALL) else None
+        status_arg = status if (status and status != self._FILTER_ALL) else None
+        type_arg = record_type if (record_type and record_type != self._FILTER_ALL) else None
+        date_arg = date_range if (date_range and date_range != self._FILTER_ALL) else None
 
-        self.filtered_history = filtered
+        if self.repo is not None:
+            self.filtered_history = self.repo.list_history(
+                limit=500,
+                brand=brand_arg,
+                status=status_arg,
+                record_type=type_arg,
+                date_range=date_arg,
+                search=search_text or None,
+            )
+        else:
+            filtered = list(self.all_history)
+            if brand_arg:
+                filtered = [r for r in filtered if str(r.get('brand') or '').upper() == brand_arg.upper()]
+            if status_arg:
+                filtered = [r for r in filtered if r.get('status') == status_arg]
+            if type_arg:
+                filtered = [r for r in filtered if self._record_type(r.get('batch_id')) == type_arg]
+            if date_arg:
+                now = datetime.now()
+                if date_arg == "today":
+                    threshold = now.strftime('%Y-%m-%d')
+                    filtered = [r for r in filtered if r.get('processed_at') and str(r['processed_at']).startswith(threshold)]
+                elif date_arg.startswith("last_"):
+                    days = int(date_arg.split("_")[1])
+                    threshold = (now - timedelta(days=days)).strftime('%Y-%m-%d')
+                    filtered = [r for r in filtered if r.get('processed_at') and str(r['processed_at']) >= threshold]
+            if search_text:
+                q = search_text.lower()
+                filtered = [
+                    r for r in filtered
+                    if (
+                        q in str(r.get('brand') or '').lower()
+                        or q in str(r.get('product_code') or '').lower()
+                        or q in str(r.get('error_message') or '').lower()
+                    )
+                ]
+            self.filtered_history = filtered
+
         self._populate_table()
+
+    def _has_active_filters(self) -> bool:
+        """Return True if any search query or dropdown filter is active."""
+        return bool(
+            self.search_input.text().strip()
+            or self.brand_filter.currentData() not in (None, self._FILTER_ALL)
+            or self.status_filter.currentData() not in (None, self._FILTER_ALL)
+            or self.type_filter.currentData() not in (None, self._FILTER_ALL)
+            or self.date_filter.currentData() not in (None, self._FILTER_ALL)
+        )
 
     def _on_search_changed(self, text):
         """Handle search text change"""
@@ -672,131 +747,113 @@ class FullHistoryScreen(ResponsiveWidget):
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(self.filtered_history))
 
+        status_labels = {
+            'success': "✓ Success",
+            'saved_manually': "✓ Saved manually",
+            'ready_for_review': "◷ Ready for review",
+            'blocked_non_draft': "— Blocked non-Draft",
+            'discarded': "— Discarded",
+            'failed': "✗ Failed",
+        }
+        is_dark = isDarkTheme()
+
         for row_idx, record in enumerate(self.filtered_history):
-            # Column 0: Row number
-            item = QTableWidgetItem(str(row_idx + 1))
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item.setForeground(QColor(get_text_color(isDarkTheme(), 'tertiary')))
-            self.table.setItem(row_idx, 0, item)
+            record_dict = dict(record)
 
-            # Column 1: Type
-            batch_id = record['batch_id']
-            type_label = self._record_type_label(batch_id)
-            item = QTableWidgetItem(type_label)
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(row_idx, 1, item)
-
-            # Column 2: Brand
-            item = QTableWidgetItem(str(record['brand'] or ''))
-            self.table.setItem(row_idx, 2, item)
-
-            # Column 3: Product Code
-            item = QTableWidgetItem(str(record['product_code'] or ''))
-            item.setData(Qt.ItemDataRole.UserRole, dict(record))
-            self.table.setItem(row_idx, 3, item)
-
-            # Column 4: Status
-            status = record['status']
-            status_labels = {
-                'success': "✓ Success",
-                'saved_manually': "✓ Saved manually",
-                'ready_for_review': "◷ Ready for review",
-                'blocked_non_draft': "— Blocked non-Draft",
-                'discarded': "— Discarded",
-                'failed': "✗ Failed",
-            }
-            item = QTableWidgetItem(status_labels.get(status, str(status or '')))
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if status in ('success', 'saved_manually'):
-                item.setForeground(QColor(get_status_text_color('success', isDarkTheme())))
-            elif status == 'ready_for_review':
-                item.setForeground(QColor(get_status_text_color('warning', isDarkTheme())))
-            elif status in ('blocked_non_draft', 'discarded'):
-                item.setForeground(QColor(get_text_color(isDarkTheme(), 'tertiary')))
-            else:
-                item.setForeground(QColor(get_status_text_color('error', isDarkTheme())))
-            self.table.setItem(row_idx, 4, item)
-
-            # Column 5: Duration
-            duration = record['duration_seconds']
-            item = QTableWidgetItem(f"{duration:.1f}s" if duration else "N/A")
-            item.setTextAlignment(Qt.AlignmentFlag.AlignRight)
-            self.table.setItem(row_idx, 5, item)
-
-            # Column 6: Features
-            features = record['features_uploaded'] or 0
-            item = QTableWidgetItem(str(features))
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(row_idx, 6, item)
-
-            # Column 7: Images
-            images = record['images_uploaded'] or 0
-            item = QTableWidgetItem(str(images))
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(row_idx, 7, item)
-
-            # Column 8: Error Message
-            error = record['error_message'] or ''
-            item = QTableWidgetItem(error[:200] + '...' if len(error) > 200 else error)
-            item.setToolTip(error)
-            if error:
-                item.setForeground(QColor(get_status_text_color('error', isDarkTheme())))
-            self.table.setItem(row_idx, 8, item)
-
-            # Column 9: Failed Stage
-            failed_stage = record['failed_stage'] or ''
-            item = QTableWidgetItem(failed_stage)
-            if failed_stage:
-                item.setForeground(QColor(get_status_text_color('warning', isDarkTheme())))
-            self.table.setItem(row_idx, 9, item)
-
-            # Column 10: URL/Code
-            url = record['url_or_code'] or ''
-            item = QTableWidgetItem(url[:100] + '...' if len(url) > 100 else url)
-            item.setToolTip(url)
-            if url.startswith('http'):
-                item.setForeground(QColor(get_text_color(isDarkTheme(), 'secondary')))
-                item.setData(Qt.ItemDataRole.UserRole, url)  # Store full URL
-            self.table.setItem(row_idx, 10, item)
-
-            # Column 11: Processed At
-            processed_at = record['processed_at'] or ''
-            # Format timestamp nicely
+            # Column 0: Processed At
+            processed_at = record_dict.get('processed_at') or ''
             try:
                 dt = datetime.fromisoformat(str(processed_at).replace('Z', '').replace('T', ' '))
                 formatted = dt.strftime('%Y-%m-%d %H:%M')
             except (ValueError, TypeError, AttributeError):
                 formatted = str(processed_at)
-            item = QTableWidgetItem(formatted)
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(row_idx, 11, item)
+            time_item = QTableWidgetItem(formatted)
+            time_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            time_item.setData(Qt.ItemDataRole.UserRole, record_dict)
+            self.table.setItem(row_idx, 0, time_item)
+
+            # Column 1: Brand
+            brand_item = QTableWidgetItem(str(record_dict.get('brand') or ''))
+            self.table.setItem(row_idx, 1, brand_item)
+
+            # Column 2: Product Code
+            code_item = QTableWidgetItem(str(record_dict.get('product_code') or ''))
+            code_item.setData(Qt.ItemDataRole.UserRole, record_dict)
+            self.table.setItem(row_idx, 2, code_item)
+
+            # Column 3: Status
+            status = record_dict.get('status')
+            status_item = QTableWidgetItem(status_labels.get(status, str(status or '')))
+            status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if status in ('success', 'saved_manually'):
+                status_item.setForeground(QColor(get_status_text_color('success', is_dark)))
+            elif status == 'ready_for_review':
+                status_item.setForeground(QColor(get_status_text_color('warning', is_dark)))
+            elif status in ('blocked_non_draft', 'discarded'):
+                status_item.setForeground(QColor(get_text_color(is_dark, 'tertiary')))
+            else:
+                status_item.setForeground(QColor(get_status_text_color('error', is_dark)))
+            self.table.setItem(row_idx, 3, status_item)
+
+            # Column 4: Duration
+            duration = record_dict.get('duration_seconds')
+            duration_item = QTableWidgetItem(f"{duration:.1f}s" if duration else "N/A")
+            duration_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.table.setItem(row_idx, 4, duration_item)
 
         self.table.setSortingEnabled(True)
         self._update_upload_details()
 
-        # After data is in place, auto-fit compact columns and give Error remaining space
+        # Keep column widths consistent after reload
         self._apply_column_sizing()
 
-        # Update results count
-        total = len(self.all_history)
+        # Update results count and empty state
+        total = self._summary_stats["total"] if self._summary_stats is not None else len(self.all_history)
         showing = len(self.filtered_history)
+        if showing == 0:
+            if total > 0 or self._has_active_filters():
+                self._table_stack.set_empty(
+                    True,
+                    title="No matching records",
+                    description="Try adjusting your search query or clearing active filters.",
+                    action_text="Clear filters",
+                    on_action=self._clear_filters,
+                )
+            else:
+                self._table_stack.set_empty(
+                    True,
+                    title="No upload history yet",
+                    description="Completed uploads and batch runs will appear here.",
+                    action_text="",
+                )
+        else:
+            self._table_stack.set_empty(False)
         self.results_label.setText(f"Showing {showing:,} of {total:,} records")
 
     def _on_cell_double_clicked(self, row, col):
-        """Handle cell double-click - open URL if URL column"""
-        if col == 10:  # URL column
-            item = self.table.item(row, col)
-            if item:
-                url = item.data(Qt.ItemDataRole.UserRole)
-                if url and url.startswith('http'):
-                    QDesktopServices.openUrl(QUrl(url))
+        """Handle cell double-click - open record URL when available."""
+        item = self.table.item(row, 2) or self.table.item(row, 0)
+        record = item.data(Qt.ItemDataRole.UserRole) if item else None
+        url = str(record.get("url_or_code") or "") if record else ""
+        if url.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(url))
 
     def _clear_filters(self):
         """Reset all filters"""
+        timer = getattr(self.search_input, "_debounce_timer", None)
+        if timer is not None:
+            timer.stop()
+        controls = (self.brand_filter, self.status_filter, self.type_filter, self.date_filter, self.search_input)
+        for control in controls:
+            control.blockSignals(True)
         self.brand_filter.setCurrentIndex(0)
         self.status_filter.setCurrentIndex(0)
+        self.type_filter.setCurrentIndex(0)
         self.date_filter.setCurrentIndex(0)
         self.search_input.clear()
+        for control in controls:
+            control.blockSignals(False)
+        self._apply_filters()
 
     def _export_to_excel(self):
         """Export filtered results to Excel"""
@@ -934,11 +991,20 @@ class FullHistoryScreen(ResponsiveWidget):
         self.export_btn.setText(tr("history.full.export", default="Export to Excel"))
         self.clear_filters_btn.setText(tr("history.full.clear", default="Clear Filters"))
 
+        # Table headers
+        self.table.setHorizontalHeaderLabels([
+            tr("history.col.processed_at"),
+            tr("history.col.brand"),
+            tr("history.col.product_code"),
+            tr("history.col.status"),
+            tr("history.col.duration"),
+        ])
+
         # Re-populate filters with translated text
         self._populate_filters()
 
         # Update results label
-        total = len(self.all_history)
+        total = self._summary_stats["total"] if self._summary_stats is not None else len(self.all_history)
         showing = len(self.filtered_history)
         self.results_label.setText(tr("history.full.results", default=f"Showing {showing:,} of {total:,} records").format(showing=showing, total=total))
 

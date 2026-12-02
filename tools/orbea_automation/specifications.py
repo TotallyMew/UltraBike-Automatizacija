@@ -5,7 +5,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from tools.kross_automation.specifications import sort_kross_frame_sizes
+from tools.pimbo_automation.specifications import sort_frame_sizes
 from Utilities.ProductDataSafety import SpecificationMap
 from .component_values import normalize_component_specifications
 
@@ -66,7 +66,7 @@ def build_orbea_specification_plan(name, sizes, text, *, translator=None, produc
         values["Modelis"] = model
     if color and color.casefold() != "custom":
         values["Spalva"] = color
-    ordered_sizes = sort_kross_frame_sizes(sizes)
+    ordered_sizes = sort_frame_sizes(sizes)
     if ordered_sizes:
         values["Galimi rėmo dydžiai"] = ", ".join(ordered_sizes)
     source_rows = []

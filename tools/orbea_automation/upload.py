@@ -8,43 +8,28 @@ from typing import ClassVar
 from .photo_order import VIEWS, desired_photo_order, photo_sort_key, photo_view
 
 from Managers.PimboProductEditor import PimAutomationError, PimPreparationResult, PimPreparationStatus, PimboProductEditor
-from tools.kross_automation.service import KrossPimboClient, KrossWorkflowOptions
-from tools.supplier_upload import IMAGE_SUFFIXES, SupplierUploadWorkflow, normalize_sku
-from .checkpoint import atomic_write_json, utc_now
+from tools.pimbo_automation.checkpoint import atomic_write_json, utc_now
+from tools.pimbo_automation.constants import IMAGE_SUFFIXES
+from tools.pimbo_automation.pimbo_client import SupplierPimboClient
+from tools.pimbo_automation.workflow import SupplierUploadWorkflow, SupplierWorkflowOptions, normalize_sku
 from .component_values import normalize_component_specifications
-from .photos import normalize_orbea_product_url
-from .table_packages import current_table_files, geometry_needs_recollection
+from .constants import PHOTOS_CAPTURE_VERSION, SPECIFICATIONS_CAPTURE_VERSION
+from .parsing import normalize_orbea_product_url
+from .table_packages import (
+    current_table_files,
+    geometry_needs_recollection,
+    invalidate_saved_photo_upload,
+    invalidate_saved_table_upload,
+    read_upload_result_record,
+)
 from .specifications import MANUAL_SPECIFICATION_FIELDS, build_orbea_specification_plan, parse_orbea_name
-from .website import SPECIFICATIONS_CAPTURE_VERSION
 
 METADATA_NAME = "orbea-product.json"
 
 
-def invalidate_saved_photo_upload(folder, *, sku, product_id):
-    """Keep upload history, but require refreshed source photos to be uploaded again."""
-    match = OrbeaUploadMatch(str(sku), "local_ready", str(product_id or ""), local_folder=str(folder))
-    record = OrbeaUploadService.read_upload_result(match)
-    if record and set(record.get("completed_stages", [])) & {"product_photos", "photo_order"}:
-        record["completed_stages"] = [stage for stage in record["completed_stages"]
-                                      if stage not in {"product_photos", "photo_order"}]
-        record["source_photos_refreshed_at"] = utc_now()
-        atomic_write_json(Path(folder) / "orbea-upload-result.json", record)
-
-
-def invalidate_saved_table_upload(folder, *, sku, product_id):
-    """A refreshed package has new attachments that must be uploaded again."""
-    match = OrbeaUploadMatch(str(sku), "local_ready", str(product_id or ""), local_folder=str(folder))
-    record = OrbeaUploadService.read_upload_result(match)
-    if record and set(record.get("completed_stages", [])) & {"geometry", "size_tables"}:
-        record["completed_stages"] = [stage for stage in record["completed_stages"]
-                                      if stage not in {"geometry", "size_tables"}]
-        record["source_tables_refreshed_at"] = utc_now()
-        atomic_write_json(Path(folder) / "orbea-upload-result.json", record)
-
-
 @dataclass(frozen=True)
-class OrbeaWorkflowOptions(KrossWorkflowOptions):
-    STAGES: ClassVar[tuple[str, ...]] = ("product_photos", "photo_order", *KrossWorkflowOptions.STAGES[1:], "publish_products")
+class OrbeaWorkflowOptions(SupplierWorkflowOptions):
+    STAGES: ClassVar[tuple[str, ...]] = ("product_photos", "photo_order", *SupplierWorkflowOptions.STAGES[1:], "publish_products")
     photo_order: bool = False
     publish_products: bool = False
 
@@ -137,7 +122,7 @@ class OrbeaUploadService(SupplierUploadWorkflow):
     product_data_type = OrbeaProductData
     build_specification_plan = staticmethod(build_orbea_specification_plan)
 
-    def __init__(self, pimbo_driver, *, pimbo_client_factory=KrossPimboClient, editor_factory=PimboProductEditor, db_manager=None):
+    def __init__(self, pimbo_driver, *, pimbo_client_factory=SupplierPimboClient, editor_factory=PimboProductEditor, db_manager=None):
         self.pimbo_driver = pimbo_driver
         self.pimbo_client_factory = pimbo_client_factory
         self.editor_factory = editor_factory
@@ -211,20 +196,9 @@ class OrbeaUploadService(SupplierUploadWorkflow):
 
     @staticmethod
     def read_upload_result(match):
-        path = Path(match.local_folder) / "orbea-upload-result.json"
-        try:
-            record = json.loads(path.read_text(encoding="utf-8-sig"))
-            preparation = record["preparation"]
-            if any(not isinstance(record.get(key, []), list) or not all(isinstance(stage, str) for stage in record.get(key, []))
-                   for key in ("selected_stages", "completed_stages")):
-                return None
-            if normalize_sku(preparation.get("product_code")) != normalize_sku(match.sku):
-                return None
-            if match.pimbo_product_id and preparation.get("product_id") != match.pimbo_product_id:
-                return None
-            return record
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return None
+        return read_upload_result_record(
+            match.local_folder, sku=match.sku, product_id=match.pimbo_product_id
+        )
 
     @classmethod
     def pending_table_upload_stages(cls, match):
@@ -328,7 +302,6 @@ class OrbeaUploadService(SupplierUploadWorkflow):
             data = json.loads(metadata.read_text(encoding="utf-8-sig"))
             stage = (data.get("stages") or {}).get("photos", {})
             if stage.get("status") in {"downloaded", "error", "pending", "not_available"}:
-                from .photo_packages import PHOTOS_CAPTURE_VERSION
                 if stage.get("capture_version") != PHOTOS_CAPTURE_VERSION or stage.get("status") != "downloaded":
                     return ()
                 paths = [(folder / path).resolve() for path in stage.get("package_files", [])]

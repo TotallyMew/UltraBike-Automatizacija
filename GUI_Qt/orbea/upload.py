@@ -224,6 +224,8 @@ class OrbeaUploadPanel(QWidget):
         self._photo_statuses = {}
         self._content_statuses = {}
         self._selection_locked = None
+        self._sort_column = -1
+        self._sort_order = Qt.SortOrder.AscendingOrder
         self.photo_scan = OrbeaPhotoScanWorkflow(self)
         self.content_scan = OrbeaContentScanWorkflow(self)
         self.manual_products = OrbeaManualProductWorkflow(self)
@@ -282,6 +284,10 @@ class OrbeaUploadPanel(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionsClickable(True)
+        self.table.horizontalHeader().setSortIndicatorShown(True)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self.table.horizontalHeader().sectionClicked.connect(self._sort_by_column)
         layout.addWidget(self.table)
         self.table.hide()
 
@@ -459,6 +465,8 @@ class OrbeaUploadPanel(QWidget):
         self._content_statuses = {}
         self.matches = ()
         self.results = []
+        self._sort_column = -1
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self.table.setRowCount(0)
         self._populate_models()
         self.table.hide()
@@ -504,6 +512,8 @@ class OrbeaUploadPanel(QWidget):
         self._photo_statuses = {}
         self._content_statuses = {}
         self._selection_locked = None
+        self._sort_column = -1
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         for row, match in enumerate(self.matches):
             selection = QTableWidgetItem()
             selectable = bool(match.sku and match.status != "invalid")
@@ -615,6 +625,56 @@ class OrbeaUploadPanel(QWidget):
             self.model_filter.addItem(f"{model or self._t('other_models', 'Other models')} ({count})", userData=model or "__other__")
         self.model_filter.setCurrentIndex(max(0, self.model_filter.findData(previous)))
         self.model_filter.blockSignals(False)
+        self._apply_model_filter()
+
+    def _sort_by_column(self, column: int):
+        if column <= 0 or not self.matches or self.is_running() or self.screen.is_running():
+            return
+        if self._sort_column == column:
+            order = (
+                Qt.SortOrder.DescendingOrder
+                if self._sort_order == Qt.SortOrder.AscendingOrder
+                else Qt.SortOrder.AscendingOrder
+            )
+        else:
+            order = Qt.SortOrder.AscendingOrder
+        self._sort_column = column
+        self._sort_order = order
+
+        current_row = self.table.currentRow()
+        current_identity = (
+            product_identity(self.matches[current_row])
+            if 0 <= current_row < len(self.matches)
+            else None
+        )
+        blocked = self.table.blockSignals(True)
+        try:
+            rows_data = []
+            for row, match in enumerate(self.matches):
+                key_item = self.table.item(row, column)
+                sort_key = (key_item.text() if key_item is not None else "").casefold()
+                items = [self.table.takeItem(row, c) for c in range(self.table.columnCount())]
+                rows_data.append((sort_key, row, match, items))
+            rows_data.sort(
+                key=lambda entry: (entry[0], entry[1]),
+                reverse=(order == Qt.SortOrder.DescendingOrder),
+            )
+
+            self.matches = tuple(entry[2] for entry in rows_data)
+            for new_row, (_, _, _, items) in enumerate(rows_data):
+                for c, item in enumerate(items):
+                    if item is not None:
+                        self.table.setItem(new_row, c, item)
+            if current_identity is not None:
+                for new_row, match in enumerate(self.matches):
+                    if product_identity(match) == current_identity:
+                        self.table.setCurrentCell(new_row, 1)
+                        break
+        finally:
+            self.table.blockSignals(blocked)
+
+        self.table.horizontalHeader().setSortIndicator(column, order)
+        self.screen.workflow_controller.remember_selection(self)
         self._apply_model_filter()
 
     def _apply_model_filter(self, *_args):

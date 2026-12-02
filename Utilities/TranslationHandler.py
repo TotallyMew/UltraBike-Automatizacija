@@ -1,4 +1,8 @@
+import logging
+
 from Database.ConnectionAccess import with_database_lock
+
+logger = logging.getLogger(__name__)
 
 
 class TranslationHandler:
@@ -226,8 +230,8 @@ def load_translations(translation_file: str) -> dict:
                     key = parts[0].strip().title()
                     value = parts[1].strip()
                     translations[key] = value
-    except:
-        pass
+    except (OSError, UnicodeDecodeError, TypeError) as error:
+        logger.warning("Failed to load translations from %s: %s", translation_file, error)
     return translations
 
 def load_value_translations(translation_file: str) -> dict:
@@ -244,6 +248,6 @@ def load_value_translations(translation_file: str) -> dict:
                     original_value = parts[0].strip().upper()
                     translated_value = parts[1].strip()
                     value_translations[original_value] = translated_value
-    except:
-        pass
+    except (OSError, UnicodeDecodeError, TypeError) as error:
+        logger.warning("Failed to load value translations from %s: %s", translation_file, error)
     return value_translations

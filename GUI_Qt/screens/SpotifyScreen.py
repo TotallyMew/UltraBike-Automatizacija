@@ -40,7 +40,7 @@ from qfluentwidgets import (
     qconfig,
 )
 
-from GUI_Qt.styles.screen_theme import apply_screen_theme
+from GUI_Qt.styles.screen_theme import CARD_MARGINS, apply_screen_theme
 from GUI_Qt.styles.theme_config import (
     COLORS,
     RADII,
@@ -48,7 +48,9 @@ from GUI_Qt.styles.theme_config import (
     get_subtle_border,
     get_surface_color,
 )
+from GUI_Qt.widgets.EmptyStateWidget import TableEmptyStack
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
+from GUI_Qt.widgets.workspace import WorkspaceColumns, connect_signal
 from GUI_Qt.workers.spotify_workers import SpotifyAuthWorker, SpotifyCallWorker
 from Managers.SpotifyManager import SpotifyManager
 
@@ -86,7 +88,7 @@ class SpotifyScreen(ResponsiveWidget):
         self._volume_commit_timer.setSingleShot(True)
         self._volume_commit_timer.setInterval(250)
         self._volume_commit_timer.timeout.connect(self._commit_volume)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
         self.retranslate_ui()
         self._set_connected_state(self.spotify.is_connected())
@@ -125,29 +127,35 @@ class SpotifyScreen(ResponsiveWidget):
         header.addWidget(self.refresh_button)
         self.layout.addLayout(header)
 
-        self.connection_card = self._card()
-        connection_layout = QHBoxLayout(self.connection_card)
-        connection_layout.setContentsMargins(20, 18, 20, 18)
-        connection_layout.setSpacing(SPACING["md"])
-        connection_text = QVBoxLayout()
-        connection_text.setSpacing(SPACING["xs"])
-        self.connection_title = StrongBodyLabel("")
-        self.connection_detail = CaptionLabel("")
-        self.connection_detail.setWordWrap(True)
-        connection_text.addWidget(self.connection_title)
-        connection_text.addWidget(self.connection_detail)
-        self.connect_button = PrimaryPushButton("")
-        self.connect_button.clicked.connect(self._connect)
-        self.disconnect_button = PushButton("")
-        self.disconnect_button.clicked.connect(self._disconnect)
-        connection_layout.addLayout(connection_text, 1)
-        connection_layout.addWidget(self.disconnect_button)
-        connection_layout.addWidget(self.connect_button)
-        self.layout.addWidget(self.connection_card)
+        self._workspace = WorkspaceColumns(sidebar_width=360)
+        self.layout.addWidget(self._workspace)
+
+        self.best_card = self._card()
+        best_layout = QVBoxLayout(self.best_card)
+        best_layout.setContentsMargins(*CARD_MARGINS)
+        best_layout.setSpacing(SPACING["xs"])
+        self.best_title = StrongBodyLabel("")
+        self.best_detail = BodyLabel("")
+        self.best_detail.setWordWrap(True)
+        self.best_tracks = CaptionLabel("")
+        self.best_tracks.setWordWrap(True)
+        best_layout.addWidget(self.best_title)
+        best_layout.addWidget(self.best_detail)
+        best_layout.addWidget(self.best_tracks)
+        self._workspace.main_layout.addWidget(self.best_card)
+
+        (
+            self.work_tracks_card,
+            self.work_tracks_title,
+            self.work_tracks_note,
+            self.work_tracks,
+            self.work_tracks_stack,
+        ) = self._ranking_card()
+        self._workspace.main_layout.addWidget(self.work_tracks_card)
 
         self.player_card = self._card()
         player = QVBoxLayout(self.player_card)
-        player.setContentsMargins(20, 18, 20, 18)
+        player.setContentsMargins(*CARD_MARGINS)
         player.setSpacing(SPACING["md"])
         player_header = QHBoxLayout()
         self.now_playing_title = StrongBodyLabel("")
@@ -210,49 +218,48 @@ class SpotifyScreen(ResponsiveWidget):
         controls.addWidget(self.volume_slider)
         controls.addWidget(self.volume_value)
         player.addLayout(controls)
-        self.layout.addWidget(self.player_card)
+        self._workspace.main_layout.addWidget(self.player_card)
+        self._workspace.main_layout.addStretch()
 
-        analytics_toolbar = QHBoxLayout()
-        analytics_toolbar.setSpacing(SPACING["sm"])
+        self.connection_card = self._card()
+        connection_layout = QVBoxLayout(self.connection_card)
+        connection_layout.setContentsMargins(*CARD_MARGINS)
+        connection_layout.setSpacing(SPACING["md"])
+        self.connection_title = StrongBodyLabel("")
+        self.connection_detail = CaptionLabel("")
+        self.connection_detail.setWordWrap(True)
+        self.connect_button = PrimaryPushButton("")
+        self.connect_button.clicked.connect(self._connect)
+        self.disconnect_button = PushButton("")
+        self.disconnect_button.clicked.connect(self._disconnect)
+        for widget in (
+            self.connection_title,
+            self.connection_detail,
+            self.connect_button,
+            self.disconnect_button,
+        ):
+            connection_layout.addWidget(widget)
+        self._workspace.side_layout.addWidget(self.connection_card)
+
+        metrics = QWidget()
+        metrics_box = QVBoxLayout(metrics)
+        metrics_box.setContentsMargins(0, 0, 0, 0)
         self.analytics_title = StrongBodyLabel("")
-        analytics_toolbar.addWidget(self.analytics_title)
-        analytics_toolbar.addStretch(1)
-        self.layout.addLayout(analytics_toolbar)
+        metrics_box.addWidget(self.analytics_title)
 
         self.metrics_grid = QGridLayout()
         self.metrics_grid.setSpacing(SPACING["md"])
         self.plays_metric, self.plays_metric_title, self.plays_metric_value = self._metric()
         self.tracks_metric, self.tracks_metric_title, self.tracks_metric_value = self._metric()
         self.sessions_metric, self.sessions_metric_title, self.sessions_metric_value = self._metric()
-        for column, widget in enumerate(
+        self.metrics_grid.setColumnStretch(0, 1)
+        for row, widget in enumerate(
             (self.plays_metric, self.tracks_metric, self.sessions_metric)
         ):
-            self.metrics_grid.addWidget(widget, 0, column)
-            self.metrics_grid.setColumnStretch(column, 1)
-        self.layout.addLayout(self.metrics_grid)
-
-        self.tables_grid = QGridLayout()
-        self.tables_grid.setSpacing(SPACING["md"])
-        self.work_tracks_card, self.work_tracks_title, self.work_tracks_note, self.work_tracks = self._ranking_card()
-        self.tables_grid.addWidget(self.work_tracks_card, 0, 0)
-        self.tables_grid.setColumnStretch(0, 1)
-        self.layout.addLayout(self.tables_grid)
-
-        self.best_card = self._card()
-        best_layout = QVBoxLayout(self.best_card)
-        best_layout.setContentsMargins(20, 18, 20, 18)
-        best_layout.setSpacing(SPACING["xs"])
-        self.best_title = StrongBodyLabel("")
-        self.best_detail = BodyLabel("")
-        self.best_detail.setWordWrap(True)
-        self.best_tracks = CaptionLabel("")
-        self.best_tracks.setWordWrap(True)
-        best_layout.addWidget(self.best_title)
-        best_layout.addWidget(self.best_detail)
-        best_layout.addWidget(self.best_tracks)
-        self.layout.addWidget(self.best_card)
-        from GUI_Qt.layouts.system import arrange_spotify
-        arrange_spotify(self)
+            self.metrics_grid.addWidget(widget, row, 0)
+        metrics_box.addLayout(self.metrics_grid)
+        self._workspace.side_layout.addWidget(metrics)
+        self._workspace.side_layout.addStretch()
 
         self.layout.addStretch(1)
 
@@ -265,7 +272,7 @@ class SpotifyScreen(ResponsiveWidget):
     def _metric(self):
         card = self._card()
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setContentsMargins(*CARD_MARGINS)
         layout.setSpacing(SPACING["xs"])
         title = CaptionLabel("")
         value = QLabel("0")
@@ -277,7 +284,7 @@ class SpotifyScreen(ResponsiveWidget):
     def _ranking_card(self):
         card = self._card()
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setContentsMargins(*CARD_MARGINS)
         layout.setSpacing(SPACING["xs"])
         title = StrongBodyLabel("")
         note = CaptionLabel("")
@@ -293,10 +300,17 @@ class SpotifyScreen(ResponsiveWidget):
         table.setShowGrid(False)
         table.setAlternatingRowColors(True)
         table.setMinimumHeight(250)
+        table_stack = TableEmptyStack(
+            table,
+            "No work-session tracks recorded yet",
+            "Play music on Spotify during work sessions to build your top tracks list.",
+            icon=FluentIcon.MUSIC,
+            parent=card,
+        )
         layout.addWidget(title)
         layout.addWidget(note)
-        layout.addWidget(table)
-        return card, title, note, table
+        layout.addWidget(table_stack)
+        return card, title, note, table, table_stack
 
     # ---------------------------------------------------------- connection
     def _connect(self) -> None:
@@ -653,6 +667,7 @@ class SpotifyScreen(ResponsiveWidget):
             ],
             ranked=True,
         )
+        self.work_tracks_stack.set_empty(self.work_tracks.rowCount() == 0)
         self._apply_best_session(local.get("best_session"))
 
     def _apply_best_session(self, session: dict[str, Any] | None) -> None:
@@ -733,21 +748,12 @@ class SpotifyScreen(ResponsiveWidget):
         while layout.count():
             layout.takeAt(0)
 
-    def _on_breakpoint_changed(self, breakpoint: str) -> None:
-        if hasattr(self, "_workspace"):
-            self._take_grid(self.metrics_grid)
-            for column in range(3):
-                self.metrics_grid.setColumnStretch(column, 1 if column == 0 else 0)
-            for index, widget in enumerate((self.plays_metric, self.tracks_metric, self.sessions_metric)):
-                self.metrics_grid.addWidget(widget, index, 0)
-            return
+    def _on_breakpoint_changed(self, _breakpoint: str) -> None:
         self._take_grid(self.metrics_grid)
-        metrics = (self.plays_metric, self.tracks_metric, self.sessions_metric)
-        columns = 1 if breakpoint == "xs" else 2 if breakpoint == "sm" else 3
-        for index, widget in enumerate(metrics):
-            self.metrics_grid.addWidget(widget, index // columns, index % columns)
-        self._take_grid(self.tables_grid)
-        self.tables_grid.addWidget(self.work_tracks_card, 0, 0)
+        for column in range(3):
+            self.metrics_grid.setColumnStretch(column, 1 if column == 0 else 0)
+        for index, widget in enumerate((self.plays_metric, self.tracks_metric, self.sessions_metric)):
+            self.metrics_grid.addWidget(widget, index, 0)
 
     # --------------------------------------------------------- translations
     def retranslate_ui(self) -> None:
@@ -786,7 +792,6 @@ class SpotifyScreen(ResponsiveWidget):
             self._poll_timer.setInterval(self.FOREGROUND_POLL_INTERVAL_MS)
             self._poll_timer.start()
             self._playback_tick_timer.start()
-            QTimer.singleShot(0, self._poll_playback)
 
     def hideEvent(self, event) -> None:
         if self.spotify.is_connected():
@@ -822,7 +827,6 @@ class SpotifyScreen(ResponsiveWidget):
         apply_screen_theme(self, "SpotifyScreen", scroll=self.scroll, content=self.content)
         dark = isDarkTheme()
         text = COLORS["text_primary_dark" if dark else "text_primary_light"]
-        muted = COLORS["text_secondary_dark" if dark else "text_secondary_light"]
         surface = get_surface_color(dark)
         alternate = get_surface_color(dark, "alternate")
         border = get_subtle_border(dark)
@@ -852,10 +856,6 @@ class SpotifyScreen(ResponsiveWidget):
             SpotifyScreen QTableWidget {{
                 background-color: {surface}; alternate-background-color: {alternate};
                 color: {text}; border: none;
-            }}
-            SpotifyScreen QHeaderView::section {{
-                background-color: {alternate}; color: {muted}; border: none;
-                padding: 6px;
             }}
             """
         )

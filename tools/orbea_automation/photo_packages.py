@@ -10,14 +10,14 @@ from pathlib import Path
 
 from .catalogue import normalize_code
 from .checkpoint import utc_now, atomic_write_json
+from .constants import PHOTOS_CAPTURE_VERSION
 from .image_store import link_image
 from .models import RunCancelled
 from .photos import OrbeaPhotoService, OrbeaPhotoVariant, parse_orbea_photo_product
 from .specifications import parse_orbea_name
+from .table_packages import stage_complete
 from .utils import canonicalize_url, relative_or_absolute, product_source_key
 from .website import template_code, product_matches
-
-PHOTOS_CAPTURE_VERSION = 2
 
 
 def _colour_key(value):
@@ -159,7 +159,6 @@ def package_folder(checkpoint, row):
 
 
 def collect_colour_photos(service, product, row, config, checkpoint, token, log, cache, folder, *, website):
-    from .collection import stage_complete
     key = product_source_key(row)
     if key not in cache:
         entry = cache[key] = {"matches": {}, "errors": {}, "results": {}}

@@ -23,8 +23,16 @@ from qfluentwidgets import (
     TitleLabel, qconfig,
 )
 
-from GUI_Qt.styles.screen_theme import PAGE_MARGINS, PAGE_SPACING
+from GUI_Qt.styles.screen_theme import PAGE_MARGINS, PAGE_SPACING, apply_screen_theme
+from GUI_Qt.widgets.EmptyStateWidget import TableEmptyStack
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
+from GUI_Qt.widgets.workspace import (
+    WorkspaceColumns,
+    bind_text,
+    card,
+    connect_signal,
+    heading,
+)
 from Managers.OperationTracker import OperationStatus, TERMINAL_STATUSES
 
 
@@ -34,9 +42,15 @@ class ActivityScreen(ResponsiveWidget):
         self.main = main_window
         self.tracker = main_window.operation_tracker
         self._records = []
+        self._records_by_id = {}
+        self._activity_filter = "all"
+        self._filter_buttons = {}
         self._build_ui()
-        self.tracker.operationChanged.connect(lambda _operation_id: self.refresh())
-        self.main.i18n.languageChanged.connect(lambda _language: self.retranslate_ui())
+        connect_signal(
+            self.tracker.operationChanged,
+            self,
+            lambda _operation_id: self.refresh(),
+        )
         self.retranslate_ui()
         self.refresh()
 
@@ -56,6 +70,28 @@ class ActivityScreen(ResponsiveWidget):
         header.addWidget(self.refresh_button)
         layout.addLayout(header)
 
+        filters = QHBoxLayout()
+        for value, key in (
+            ("all", "layout.all"),
+            ("running", "layout.running"),
+            ("attention", "layout.attention"),
+            ("done", "layout.done"),
+        ):
+            button = bind_text(PushButton(), self.main, key)
+            button.setCheckable(True)
+            button.setChecked(value == "all")
+            button.clicked.connect(
+                lambda _checked=False, status=value: self._set_activity_filter(status)
+            )
+            self._filter_buttons[value] = button
+            filters.addWidget(button)
+        filters.addStretch()
+        layout.addLayout(filters)
+
+        self._workspace = WorkspaceColumns()
+        layout.addWidget(self._workspace, 1)
+
+        table_card, table_box = card()
         self.table = QTableWidget(0, 8)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -64,47 +100,122 @@ class ActivityScreen(ResponsiveWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setMinimumHeight(400)
+        self.table.setColumnHidden(5, True)
+        self.table.setColumnHidden(7, True)
+        for column, width in ((0, 160), (1, 100), (2, 110), (3, 130)):
+            self.table.setColumnWidth(column, width)
         self.table.itemSelectionChanged.connect(self._update_actions)
-        layout.addWidget(self.table, 1)
+        self._table_stack = TableEmptyStack(
+            self.table,
+            "No recorded operations yet",
+            "Background jobs, batch uploads, and tool runs will appear here.",
+            icon=FluentIcon.HISTORY,
+            parent=table_card,
+        )
+        table_box.addWidget(self._table_stack)
+        self._workspace.main_layout.addWidget(table_card)
 
-        actions = QHBoxLayout()
-        self.cancel_button = PushButton(FluentIcon.CANCEL, "")
+        details_card, details_box = card()
+        details_box.addWidget(heading(self.main, "layout.selected_job"))
+        self._job_details = BodyLabel()
+        self._job_details.setWordWrap(True)
+        details_box.addWidget(self._job_details)
+
         self.open_workflow_button = PushButton(FluentIcon.APPLICATION, "")
         self.open_output_button = PushButton(FluentIcon.FOLDER, "")
         self.copy_button = PushButton(FluentIcon.COPY, "")
-        self.cancel_button.clicked.connect(self._cancel)
+        self.cancel_button = PushButton(FluentIcon.CANCEL, "")
         self.open_workflow_button.clicked.connect(self._open_workflow)
         self.open_output_button.clicked.connect(self._open_output)
         self.copy_button.clicked.connect(self._copy_diagnostics)
-        actions.addStretch()
+        self.cancel_button.clicked.connect(self._cancel)
         for button in (
-            self.cancel_button,
             self.open_workflow_button,
             self.open_output_button,
             self.copy_button,
+            self.cancel_button,
         ):
-            actions.addWidget(button)
-        layout.addLayout(actions)
-        from GUI_Qt.layouts.records import arrange_activity
-        arrange_activity(self)
-        from GUI_Qt.styles.screen_theme import apply_screen_theme
+            details_box.addWidget(button)
+        self._workspace.side_layout.addWidget(details_card)
+        self._workspace.side_layout.addStretch()
+
         self._apply_screen_theme = lambda: apply_screen_theme(self, "ActivityScreen")
-        from GUI_Qt.widgets.workspace import connect_signal
         connect_signal(qconfig.themeChangedFinished, self, self._apply_screen_theme)
         self._apply_screen_theme()
         self._update_actions()
 
+    def _set_activity_filter(self, value: str) -> None:
+        self._activity_filter = value
+        for item, control in self._filter_buttons.items():
+            control.setChecked(item == value)
+        self.refresh()
+
+    def _filter_records(self, records):
+        status = self._activity_filter
+        if status == "all":
+            return records
+        if status == "running":
+            return [r for r in records if r.status not in TERMINAL_STATUSES]
+        if status == "attention":
+            return [
+                r
+                for r in records
+                if r.status
+                in (
+                    OperationStatus.PARTIAL,
+                    OperationStatus.FAILED,
+                    OperationStatus.INTERRUPTED,
+                )
+            ]
+        return [
+            r
+            for r in records
+            if r.status in (OperationStatus.SUCCEEDED, OperationStatus.CANCELLED)
+        ]
+
+    def _update_job_details(self) -> None:
+        record = self._selected()
+        tr = self.main.i18n.tr
+        if not record:
+            self._job_details.setText(tr("layout.select_job"))
+            return
+        parts = [
+            tr("activity.kind." + record.kind.value),
+            tr("activity.status." + record.status.value),
+        ]
+        for key, value in (
+            ("stage", record.stage),
+            ("message", record.message),
+            ("output", record.output_path),
+        ):
+            if value:
+                parts.append(tr("activity.column." + key) + ": " + str(value))
+        if record.error_summary:
+            parts.append(record.error_summary)
+        self._job_details.setText("\n\n".join(parts))
+
     def _selected(self):
         row = self.table.currentRow()
-        if row < 0 or row >= len(self._records):
+        if row < 0:
             return None
-        return self._records[row]
+        item = self.table.item(row, 0)
+        if item is not None:
+            record_id = item.data(Qt.ItemDataRole.UserRole)
+            if record_id is not None:
+                return self._records_by_id.get(record_id)
+        if row < len(self._records):
+            return self._records[row]
+        return None
 
     def refresh(self) -> None:
-        selected_id = self._selected().id if self._selected() else ""
-        self._records = self._filter_records(self.tracker.list(limit=500))
+        selected = self._selected()
+        selected_id = selected.id if selected else ""
+        all_records = self.tracker.list(limit=500)
+        self._records = self._filter_records(all_records)
+        self._records_by_id = {record.id: record for record in self._records}
+        self.table.setSortingEnabled(False)
         self.table.setRowCount(len(self._records))
-        selected_row = -1
         for row, record in enumerate(self._records):
             progress = (
                 f"{record.current}/{record.total} ({record.progress_percent}%)"
@@ -124,11 +235,34 @@ class ActivityScreen(ResponsiveWidget):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value or ""))
                 item.setToolTip(str(value or ""))
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, record.id)
                 self.table.setItem(row, column, item)
-            if record.id == selected_id:
-                selected_row = row
-        if selected_row >= 0:
-            self.table.selectRow(selected_row)
+        self.table.setSortingEnabled(True)
+        if selected_id:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == selected_id:
+                    self.table.selectRow(row)
+                    break
+        if not self._records:
+            if self._activity_filter != "all" or all_records:
+                self._table_stack.set_empty(
+                    True,
+                    title="No jobs match this filter",
+                    description="Switch back to All to view all recorded operations.",
+                    action_text="Show all",
+                    on_action=lambda: self._set_activity_filter("all"),
+                )
+            else:
+                self._table_stack.set_empty(
+                    True,
+                    title="No recorded operations yet",
+                    description="Background jobs, batch uploads, and tool runs will appear here.",
+                    action_text="",
+                )
+        else:
+            self._table_stack.set_empty(False)
         self.summary_label.setText(
             self.main.i18n.tr(
                 "activity.summary",

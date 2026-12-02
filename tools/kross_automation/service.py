@@ -10,16 +10,10 @@ from __future__ import annotations
 
 import html
 import json
-import re
-import time
-from dataclasses import asdict, dataclass, field, replace
-from io import BytesIO
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Iterable, Sequence
-from urllib.parse import quote, urljoin, urlparse
-
-import requests
-from bs4 import BeautifulSoup
+from typing import Any, Callable, Iterable, Sequence
 
 from Managers.PimboProductEditor import (
     PimAiStepResult,
@@ -29,1340 +23,45 @@ from Managers.PimboProductEditor import (
     PimboProductEditor,
 )
 from Utilities.TranslationHandler import TranslationHandler
+from tools.pimbo_automation.checkpoint import atomic_write_json
+from tools.pimbo_automation.pimbo_client import (
+    PimboBrowserClient,
+    PimboFilterOptions,
+    PimboFilterSpec,
+)
 from tools.supplier_upload import SupplierUploadWorkflow, sku_folder_name
+
+from .catalog import KrossPublicCatalog
+from .models import (
+    IMAGE_SUFFIXES,
+    KROSS_DESCRIPTION_NAME,
+    KROSS_HOME_URL,
+    KROSS_METADATA_NAME,
+    KROSS_SPECIFICATIONS_NAME,
+    MIN_KROSS_PRODUCT_PHOTO_LONG_EDGE,
+    PIMBO_PRODUCTS_URL,
+    PRODUCT_PHOTO_UPLOAD_BATCH_PAUSE_SECONDS,
+    PRODUCT_PHOTO_UPLOAD_BATCH_SIZE,
+    KrossCollectionOptions,
+    KrossCollectionTarget,
+    KrossDiscoveryResult,
+    KrossMatch,
+    KrossPimboProduct,
+    KrossProductData,
+    KrossUploadResult,
+    KrossWorkflowOptions,
+    _clean,
+    is_kross_variant_sku,
+    normalize_sku,
+    parse_collection_targets,
+    unique_skus,
+)
+from .pimbo import KrossPimboClient, KrossPimboScanner
 from .specifications import (
     KrossSpecificationPlan,
     build_kross_specification_plan,
 )
-from tools.orbea_automation.models import PimboFilterOptions, PimboFilterSpec
-from tools.orbea_automation.pimbo import PimboBrowserClient
-
-
-KROSS_HOME_URL = "https://kross.pl/"
-PIMBO_PRODUCTS_URL = "https://pim.bo.ultrabike.lt/dashboard/products"
-IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
-KROSS_METADATA_NAME = "kross-product.json"
-KROSS_DESCRIPTION_NAME = "description.html"
-KROSS_SPECIFICATIONS_NAME = "specifications.txt"
-PRODUCT_PHOTO_UPLOAD_BATCH_SIZE = 10
-PRODUCT_PHOTO_UPLOAD_BATCH_PAUSE_SECONDS = 1.0
-MIN_KROSS_PRODUCT_PHOTO_LONG_EDGE = 400
-
-
-def _clean(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "").replace("\xa0", " ")).strip()
-
-
-def normalize_sku(value: str) -> str:
-    """Normalize presentation text while retaining punctuation used in Pimbo SKUs."""
-
-    return re.sub(r"[^A-Za-z0-9._()/-]", "", str(value or "").upper())
-
-
-def is_kross_variant_sku(value: str) -> bool:
-    """Return whether a value has the shape of a real KROSS variant code."""
-
-    return bool(re.fullmatch(r"KR[A-Z0-9]{12,28}", normalize_sku(value)))
-
-
-def unique_skus(values: Iterable[str]) -> tuple[str, ...]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for value in values:
-        sku = normalize_sku(value)
-        if sku and sku not in seen:
-            seen.add(sku)
-            result.append(sku)
-    return tuple(result)
-
-
-@dataclass(frozen=True)
-class KrossMatch:
-    sku: str
-    status: str
-    pimbo_product_id: str = ""
-    pimbo_product_name: str = ""
-    pimbo_product_url: str = ""
-    kross_product_name: str = ""
-    kross_url: str = ""
-    note: str = ""
-    variant_skus: tuple[str, ...] = ()
-    local_folder: str = ""
-
-    @property
-    def ready(self) -> bool:
-        if self.status not in {"found", "collected", "collected_with_warnings", "local_ready"}:
-            return False
-        return bool(
-            self.sku
-            and (
-                self.local_folder
-                or (self.pimbo_product_url and self.kross_url)
-            )
-        )
-
-
-@dataclass(frozen=True)
-class KrossDiscoveryResult:
-    matches: tuple[KrossMatch, ...]
-
-    @property
-    def found(self) -> int:
-        return sum(item.ready for item in self.matches)
-
-
-@dataclass(frozen=True)
-class KrossProductData:
-    url: str
-    name: str
-    description_html: str
-    specification_text: str
-    image_urls: tuple[str, ...]
-    variant_skus: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class KrossCollectionTarget:
-    """One manually supplied SKU, URL, or explicit SKU/URL pair."""
-
-    sku: str = ""
-    url: str = ""
-
-    @property
-    def label(self) -> str:
-        return self.sku or self.url
-
-
-def parse_collection_targets(
-    values: Iterable[str | KrossCollectionTarget],
-) -> tuple[KrossCollectionTarget, ...]:
-    """Parse pasted SKUs, KROSS URLs, and ``SKU | URL`` pairs."""
-
-    targets: list[KrossCollectionTarget] = []
-    seen: set[tuple[str, str]] = set()
-    for value in values:
-        if isinstance(value, KrossCollectionTarget):
-            candidates = (value,)
-        else:
-            text = str(value or "").strip()
-            if not text:
-                continue
-            urls = re.findall(r"https?://[^\s|,;]+", text, flags=re.IGNORECASE)
-            remainder = re.sub(r"https?://[^\s|,;]+", " ", text, flags=re.IGNORECASE)
-            skus = unique_skus(re.split(r"[\s|,;]+", remainder))
-            if urls:
-                candidates_list = [
-                    KrossCollectionTarget(skus[0] if skus else "", urls[0])
-                ]
-                candidates_list.extend(KrossCollectionTarget(sku=sku) for sku in skus[1:])
-                candidates_list.extend(KrossCollectionTarget(url=url) for url in urls[1:])
-                candidates = tuple(candidates_list)
-            else:
-                candidates = tuple(KrossCollectionTarget(sku=sku) for sku in skus)
-        for candidate in candidates:
-            normalized = KrossCollectionTarget(
-                normalize_sku(candidate.sku), str(candidate.url or "").strip()
-            )
-            key = (normalized.sku, normalized.url.casefold())
-            if (normalized.sku or normalized.url) and key not in seen:
-                seen.add(key)
-                targets.append(normalized)
-    return tuple(targets)
-
-
-@dataclass(frozen=True)
-class KrossPimboProduct:
-    product_id: str
-    product_name: str
-    product_url: str
-    visible_code: str
-    variant_skus: tuple[str, ...]
-    error: str = ""
-
-
-@dataclass(frozen=True)
-class KrossCollectionOptions:
-    """KROSS data that should be saved locally during the collection pass."""
-
-    STAGES: ClassVar[tuple[str, ...]] = (
-        "product_photos",
-        "dimensions",
-        "description_source",
-        "specifications_source",
-    )
-
-    product_photos: bool = True
-    dimensions: bool = True
-    description_source: bool = True
-    specifications_source: bool = True
-
-    @property
-    def any_selected(self) -> bool:
-        return any(getattr(self, name) for name in self.STAGES)
-
-    @classmethod
-    def only(cls, *stages: str) -> "KrossCollectionOptions":
-        unknown = set(stages) - set(cls.STAGES)
-        if unknown:
-            raise ValueError(f"Unknown KROSS collection stage(s): {', '.join(sorted(unknown))}")
-        selected = set(stages)
-        return cls(**{name: name in selected for name in cls.STAGES})
-
-
-@dataclass(frozen=True)
-class KrossWorkflowOptions:
-    """Independently selectable stages for one KROSS → PIMBO run."""
-
-    STAGES: ClassVar[tuple[str, ...]] = (
-        "product_photos",
-        "size_tables",
-        "geometry",
-        "description_source",
-        "description_magic_ai",
-        "product_family",
-        "brand",
-        "category_magic_ai",
-        "translations",
-        "save",
-        "specifications_prefill",
-        "specifications_magic_ai",
-    )
-
-    product_photos: bool = True
-    size_tables: bool = True
-    geometry: bool = True
-    brand: bool = True
-    product_family: bool = True
-    description_source: bool = True
-    description_magic_ai: bool = True
-    category_magic_ai: bool = True
-    specifications_prefill: bool = True
-    specifications_magic_ai: bool = True
-    translations: bool = True
-    save: bool = True
-
-    @property
-    def any_selected(self) -> bool:
-        return any(getattr(self, name) for name in self.STAGES)
-
-    @property
-    def photos_only(self) -> bool:
-        return self.product_photos and set(self.selected_stages) <= {"product_photos", "save"}
-
-    @property
-    def allows_multiple_products(self) -> bool:
-        # Product photos are attached immediately by PIMBO, separately from form Save.
-        return self.save or self.photos_only
-
-    @property
-    def needs_catalogue(self) -> bool:
-        return any((
-            self.product_photos,
-            self.size_tables,
-            self.geometry,
-            self.description_source,
-            self.specifications_prefill,
-            self.specifications_magic_ai,
-        ))
-
-    @property
-    def needs_output_folder(self) -> bool:
-        return self.product_photos or self.size_tables or self.geometry
-
-    @property
-    def selected_stages(self) -> tuple[str, ...]:
-        return tuple(name for name in self.STAGES if getattr(self, name))
-
-    @classmethod
-    def only(cls, *stages: str) -> "KrossWorkflowOptions":
-        unknown = set(stages) - set(cls.STAGES)
-        if unknown:
-            raise ValueError(f"Unknown KROSS workflow stage(s): {', '.join(sorted(unknown))}")
-        selected = set(stages)
-        return cls(**{name: name in selected for name in cls.STAGES})
-
-
-@dataclass(frozen=True)
-class KrossUploadResult:
-    match: KrossMatch
-    preparation: PimPreparationResult
-    downloaded_images: tuple[Path, ...] = ()
-    product: KrossProductData | None = None
-    dimensions_image: Path | None = None
-    size_chart_image: Path | None = None
-    options: KrossWorkflowOptions = field(default_factory=KrossWorkflowOptions)
-    completed_stages: tuple[str, ...] = ()
-
-    @property
-    def succeeded(self) -> bool:
-        return self.preparation.status in {
-            PimPreparationStatus.NO_CHANGES,
-            PimPreparationStatus.READY_FOR_REVIEW,
-            PimPreparationStatus.SAVED_AUTOMATICALLY,
-        }
-
-
-class KrossPublicCatalog:
-    """Read KROSS public product pages and download their product images."""
-
-    def __init__(
-        self,
-        session: requests.Session | None = None,
-        *,
-        timeout: float = 30.0,
-        browser_driver: Any | None = None,
-    ) -> None:
-        self.session = session or requests.Session()
-        self.timeout = timeout
-        self.browser_driver = browser_driver
-        self.session.headers.setdefault(
-            "User-Agent",
-            "UltraBike KROSS catalogue assistant/1.0 (+https://ultrabike.lt)",
-        )
-
-    def _get(self, url: str) -> requests.Response:
-        response = self.session.get(url, timeout=self.timeout)
-        response.raise_for_status()
-        return response
-
-    @staticmethod
-    def _absolute(base_url: str, value: str) -> str:
-        return urljoin(base_url, str(value or "").strip())
-
-    @staticmethod
-    def _hosted_by_kross(value: str) -> bool:
-        parsed = urlparse(value)
-        return parsed.scheme == "https" and parsed.netloc.casefold().endswith("kross.pl")
-
-    @classmethod
-    def _is_product_url(cls, value: str) -> bool:
-        if not cls._hosted_by_kross(value):
-            return False
-        path = urlparse(value).path.rstrip("/").casefold()
-        if not path or path.startswith("/catalogsearch/result"):
-            return False
-        return not any(
-            path.startswith(prefix)
-            for prefix in (
-                "/customer", "/checkout", "/cart", "/wishlist", "/blog",
-                "/kontakt", "/uslugi", "/salony-firmowe", "/mapa-sklepow",
-            )
-        )
-
-    @staticmethod
-    def _dismiss_browser_overlays(driver: Any) -> None:
-        """Dismiss KROSS cookie/newsletter layers without retaining elements."""
-
-        from selenium.webdriver.common.by import By
-
-        selectors = (
-            "#CybotCookiebotDialogBodyButtonDecline",
-            "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
-            "#onetrust-reject-all-handler",
-            "#onetrust-accept-btn-handler",
-        )
-        text_labels = (
-            "Nie, dziękuję", "Nie, dziekuje", "Odmowa",
-            "Zezwól na wszystkie", "Akceptuję", "Akceptuj",
-        )
-        for _attempt in range(3):
-            clicked = False
-            for selector in selectors:
-                try:
-                    elements = driver.find_elements(By.CSS_SELECTOR, selector)
-                except Exception:
-                    elements = []
-                for element in elements:
-                    try:
-                        if element.is_displayed():
-                            driver.execute_script("arguments[0].click();", element)
-                            clicked = True
-                            break
-                    except Exception:
-                        continue
-                if clicked:
-                    break
-            if not clicked:
-                for label in text_labels:
-                    literal = label.replace("'", "\\'")
-                    try:
-                        elements = driver.find_elements(
-                            By.XPATH,
-                            f"//button[contains(normalize-space(.), '{literal}')]|"
-                            f"//*[@role='button' and contains(normalize-space(.), '{literal}') ]",
-                        )
-                    except Exception:
-                        elements = []
-                    for element in elements:
-                        try:
-                            if element.is_displayed():
-                                driver.execute_script("arguments[0].click();", element)
-                                clicked = True
-                                break
-                        except Exception:
-                            continue
-                    if clicked:
-                        break
-            if not clicked:
-                break
-            time.sleep(0.2)
-
-        # The direct Magento search does not require either overlay. Hiding a
-        # leftover known layer is a safe final fallback for browser automation.
-        try:
-            driver.execute_script(
-                """
-                for (const selector of [
-                  '#CybotCookiebotDialog', '#CybotCookiebotDialogBodyUnderlay',
-                  'div.snrs-modal', '#snrs-wp-subscriber'
-                ]) {
-                  for (const node of document.querySelectorAll(selector)) {
-                    node.style.setProperty('display', 'none', 'important');
-                  }
-                }
-                document.documentElement.style.removeProperty('overflow');
-                document.body.style.removeProperty('overflow');
-                """
-            )
-        except Exception:
-            pass
-
-    def _page_contains_sku(self, url: str, sku: str) -> bool:
-        try:
-            response = self._get(url)
-        except requests.RequestException:
-            return False
-        text = normalize_sku(BeautifulSoup(response.text, "html.parser").get_text(" ", strip=True))
-        return normalize_sku(sku) in text
-
-    @staticmethod
-    def _visible(elements: Iterable[Any]) -> list[Any]:
-        visible: list[Any] = []
-        for element in elements:
-            try:
-                if element.is_displayed():
-                    visible.append(element)
-            except Exception:
-                continue
-        return visible
-
-    def _find_product_url_in_browser(self, sku: str) -> tuple[str, str]:
-        """Use Magento's direct search URL, avoiding the blocked search widget."""
-
-        driver = self.browser_driver
-        if driver is None:
-            return "", ""
-        sku = normalize_sku(sku)
-        lookup_timeout = min(max(float(self.timeout), 1.0), 12.0)
-        try:
-            driver.set_page_load_timeout(lookup_timeout)
-        except Exception:
-            pass
-        search_url = f"https://kross.pl/catalogsearch/result/?q={quote(sku)}"
-        try:
-            driver.get(search_url)
-        except Exception:
-            # Firefox can report a page-load timeout after the useful search DOM
-            # is already present.  Inspect that partial page before giving up.
-            pass
-        self._dismiss_browser_overlays(driver)
-        deadline = time.monotonic() + lookup_timeout
-        while time.monotonic() < deadline:
-            current_url = str(driver.current_url or "")
-            try:
-                page_html = str(driver.page_source or "")
-                page_text = normalize_sku(page_html)
-            except Exception:
-                page_html = ""
-                page_text = ""
-            if self._is_product_url(current_url) and sku in page_text:
-                try:
-                    title = _clean(driver.title)
-                except Exception:
-                    title = ""
-                return current_url, title
-            if "BRAKWYNIKOWWYSZUKIWANIA" in page_text:
-                return "", ""
-            # Some KROSS searches show a result tile instead of redirecting.
-            # Open likely product tiles in the browser and validate their page
-            # against the exact SKU, avoiding slow serial requests in the
-            # background while the old geometry page remains visible.
-            if page_html:
-                soup = BeautifulSoup(page_html, "html.parser")
-                links: list[tuple[int, str, str]] = []
-                seen: set[str] = set()
-                for anchor in soup.select("a[href]"):
-                    href = self._absolute(current_url or search_url, anchor.get("href", ""))
-                    if href in seen or not self._is_product_url(href):
-                        continue
-                    parent = anchor.find_parent(
-                        class_=re.compile(r"product|item|tile", re.IGNORECASE)
-                    )
-                    if parent is None:
-                        continue
-                    parent_text = normalize_sku(parent.get_text(" ", strip=True))
-                    title = _clean(anchor.get_text(" ", strip=True))
-                    image = anchor.select_one("img[alt]")
-                    if not title and image is not None:
-                        title = _clean(image.get("alt"))
-                    seen.add(href)
-                    links.append((0 if sku in parent_text else 1, href, title))
-                if links:
-                    for _priority, href, title in sorted(links)[:8]:
-                        try:
-                            driver.get(href)
-                        except Exception:
-                            pass
-                        try:
-                            candidate_url = str(driver.current_url or href)
-                            candidate_text = normalize_sku(driver.page_source)
-                        except Exception:
-                            continue
-                        if self._is_product_url(candidate_url) and sku in candidate_text:
-                            try:
-                                browser_title = _clean(driver.title)
-                            except Exception:
-                                browser_title = ""
-                            return candidate_url, browser_title or title
-                    return "", ""
-            time.sleep(0.15)
-        return "", ""
-
-    def find_product_url(self, sku: str) -> tuple[str, str]:
-        """Find and validate one KROSS product page for ``sku``.
-
-        Direct search URLs are tried first to keep discovery fast.  Every
-        candidate is validated against the product page, so stale result cards
-        and generic category pages cannot become upload targets.
-        """
-
-        sku = normalize_sku(sku)
-        if not sku:
-            return "", ""
-        # With a connected browser, move away from the preceding geometry page
-        # immediately.  Previously the browser appeared frozen there while up
-        # to five background HTTP searches each waited on a network timeout.
-        if self.browser_driver is not None:
-            return self._find_product_url_in_browser(sku)
-        candidates = (
-            f"https://kross.pl/catalogsearch/result/?q={sku}",
-            f"https://kross.pl/szukaj?query={sku}",
-            f"https://kross.pl/search?query={sku}",
-            f"https://kross.pl/search?q={sku}",
-            f"https://kross.pl/search?search={sku}",
-        )
-        for search_url in candidates:
-            try:
-                response = self._get(search_url)
-            except requests.RequestException:
-                continue
-            soup = BeautifulSoup(response.text, "html.parser")
-            response_url = str(response.url or search_url)
-            page_text = normalize_sku(soup.get_text(" ", strip=True))
-            if self._is_product_url(response_url) and sku in page_text:
-                return response_url, self._first_text(soup, ("main h1", "h1", "title"))
-            links: list[tuple[int, str, str]] = []
-            for anchor in soup.select("a[href]"):
-                href = self._absolute(response.url or search_url, anchor.get("href", ""))
-                if not self._hosted_by_kross(href):
-                    continue
-                path = urlparse(href).path.rstrip("/").casefold()
-                if not path or path in {"/", "/konto", "/koszyk", "/kontakt"}:
-                    continue
-                title = _clean(anchor.get_text(" ", strip=True))
-                image = anchor.select_one("img[alt]")
-                if not title and image is not None:
-                    title = _clean(image.get("alt"))
-                parent = anchor.find_parent(class_=re.compile(r"product|item|tile", re.IGNORECASE))
-                parent_text = normalize_sku(parent.get_text(" ", strip=True)) if parent else ""
-                priority = 0 if sku in parent_text else 1 if parent is not None else 2
-                if href not in {item[1] for item in links}:
-                    links.append((priority, href, title))
-            for _priority, href, title in sorted(links)[:80]:
-                if self._page_contains_sku(href, sku):
-                    return href, title
-        return self._find_product_url_in_browser(sku)
-
-    @staticmethod
-    def _first_text(soup: BeautifulSoup, selectors: Sequence[str]) -> str:
-        for selector in selectors:
-            element = soup.select_one(selector)
-            if element is not None:
-                value = _clean(element.get_text(" ", strip=True))
-                if value:
-                    return value
-        return ""
-
-    @staticmethod
-    def _html_fragment(element: Any) -> str:
-        if element is None:
-            return ""
-        for unwanted in element.select("script, style, noscript"):
-            unwanted.decompose()
-        return str(element).strip()
-
-    @staticmethod
-    def _product_image_asset_key(image_url: str) -> str:
-        """Collapse Magento full/thumbnail cache variants of the same asset."""
-
-        path = urlparse(image_url).path
-        match = re.search(
-            r"/media/catalog/product/cache/[^/]+/(.+)$",
-            path,
-            flags=re.IGNORECASE,
-        )
-        return (match.group(1) if match else path).casefold()
-
-    def _valid_product_image_urls(
-        self,
-        page_url: str,
-        raw_urls: Iterable[str],
-    ) -> list[str]:
-        images: list[str] = []
-        seen_assets: set[str] = set()
-        for raw_url in raw_urls:
-            image_url = self._absolute(page_url, raw_url)
-            path = urlparse(image_url).path.casefold()
-            asset_key = self._product_image_asset_key(image_url)
-            if (
-                self._hosted_by_kross(image_url)
-                and path.endswith(IMAGE_SUFFIXES)
-                and not path.endswith("/view.png")
-                and asset_key not in seen_assets
-            ):
-                seen_assets.add(asset_key)
-                images.append(image_url)
-        return images
-
-    def _product_gallery_images(self, soup: BeautifulSoup, page_url: str) -> list[str]:
-        """Return only full-resolution product gallery sources, in display order."""
-
-        gallery_sources = (
-            (".kross-gallery-slide[data-large-src]", "data-large-src"),
-            ("a.orbitvu-gallery-item-link[data-big_src]", "data-big_src"),
-            ("[data-zoom-image]", "data-zoom-image"),
-        )
-        for selector, attribute in gallery_sources:
-            images = self._valid_product_image_urls(
-                page_url,
-                (element.get(attribute) or "" for element in soup.select(selector)),
-            )
-            if images:
-                return images
-
-        # A single social-preview image is safer than treating carousel
-        # thumbnail <img> elements as uploadable product photos.
-        preview = soup.select_one("meta[property='og:image'][content]")
-        return self._valid_product_image_urls(
-            page_url,
-            (preview.get("content") if preview is not None else "",),
-        )
-
-    def fetch_product(self, url: str) -> KrossProductData:
-        if not self._hosted_by_kross(url):
-            raise ValueError("Only public https://kross.pl product URLs are supported")
-        try:
-            response = self._get(url)
-            page_url = response.url
-            page_html = response.text
-        except requests.RequestException:
-            driver = self.browser_driver
-            if driver is None:
-                raise
-            driver.get(url)
-            deadline = time.monotonic() + self.timeout
-            while time.monotonic() < deadline:
-                try:
-                    if str(driver.execute_script("return document.readyState")) == "complete":
-                        break
-                except Exception:
-                    break
-                time.sleep(0.1)
-            page_url = driver.current_url
-            page_html = driver.page_source
-        soup = BeautifulSoup(page_html, "html.parser")
-        title = self._first_text(soup, ("main h1", "h1", "meta[property='og:title']"))
-        if not title:
-            title = _clean(soup.title.string if soup.title else "")
-
-        description = None
-        for selector in (
-            "#description", "[data-role='description']", ".product-description",
-            ".product.info.detailed .description", ".description",
-        ):
-            candidate = soup.select_one(selector)
-            if candidate is not None and _clean(candidate.get_text(" ", strip=True)):
-                description = candidate
-                break
-        description_html = self._html_fragment(description)
-
-        specs: list[str] = []
-        seen_spec_rows: set[str] = set()
-        for row in soup.select(
-            "#additional tr, [id*='additional'] tr, .additional-attributes-table tr, "
-            ".product-specifications tr, .specifications tr, dl"
-        ):
-            if getattr(row, "name", "") == "dl":
-                pairs = zip(row.select("dt"), row.select("dd"))
-            else:
-                cells = row.select("th, td")
-                pairs = [(cells[0], cells[1])] if len(cells) >= 2 else []
-            for key_cell, value_cell in pairs:
-                key = _clean(key_cell.get_text(" ", strip=True))
-                value = _clean(value_cell.get_text(" ", strip=True))
-                line = f"{key}: {value}" if key and value else ""
-                if line and line not in seen_spec_rows:
-                    seen_spec_rows.add(line)
-                    specs.append(line)
-
-        images = self._product_gallery_images(soup, page_url)
-        variant_skus: list[str] = []
-        for element in soup.select("[itemprop='sku'], [data-sku], meta[itemprop='sku']"):
-            raw = (
-                element.get("content")
-                or element.get("data-sku")
-                or element.get_text(" ", strip=True)
-            )
-            candidate = normalize_sku(raw)
-            if candidate and candidate not in variant_skus:
-                variant_skus.append(candidate)
-        for raw in re.findall(
-            r'''["'](?:sku|simple_sku|product_sku)["']\s*:\s*["']([^"']+)["']''',
-            page_html,
-            flags=re.IGNORECASE,
-        ):
-            candidate = normalize_sku(html.unescape(raw))
-            if candidate and candidate not in variant_skus:
-                variant_skus.append(candidate)
-        for raw in re.findall(r"\bKR[A-Z0-9]{10,28}\b", page_html, flags=re.IGNORECASE):
-            candidate = normalize_sku(raw)
-            if candidate not in variant_skus:
-                variant_skus.append(candidate)
-        variant_skus.sort(key=lambda candidate: (not candidate.startswith("KR"), candidate))
-        return KrossProductData(
-            url=page_url,
-            name=title,
-            description_html=description_html,
-            specification_text="\n".join(specs),
-            image_urls=tuple(images),
-            variant_skus=tuple(variant_skus),
-        )
-
-    def download_images(
-        self,
-        product: KrossProductData,
-        destination: Path,
-        *,
-        log: Callable[[str], None] | None = None,
-    ) -> tuple[Path, ...]:
-        destination.mkdir(parents=True, exist_ok=True)
-        downloaded: list[Path] = []
-        for index, image_url in enumerate(product.image_urls, start=1):
-            suffix = Path(urlparse(image_url).path).suffix.casefold()
-            suffix = suffix if suffix in IMAGE_SUFFIXES else ".jpg"
-            target = destination / f"{index:02d}{suffix}"
-            try:
-                response = self._get(image_url)
-                content_type = (response.headers.get("content-type") or "").casefold()
-                if content_type and "image" not in content_type:
-                    raise ValueError(f"unexpected content type {content_type}")
-                from PIL import Image
-
-                with Image.open(BytesIO(response.content)) as image:
-                    width, height = image.size
-                    image.load()
-                if max(width, height) < MIN_KROSS_PRODUCT_PHOTO_LONG_EDGE:
-                    raise ValueError(
-                        f"thumbnail-sized image ({width}x{height}px)"
-                    )
-                target.write_bytes(response.content)
-                if target.stat().st_size:
-                    downloaded.append(target)
-                    if log:
-                        log(f"Downloaded photo {index}/{len(product.image_urls)}")
-            except Exception as error:
-                if log:
-                    log(f"Photo {index} skipped: {error}")
-        return tuple(downloaded)
-
-    def capture_dimensions(
-        self,
-        product: KrossProductData,
-        destination: Path,
-        *,
-        log: Callable[[str], None] | None = None,
-    ) -> Path | None:
-        """Capture the full-width English geometry table when one is available."""
-
-        if self.browser_driver is None:
-            if log:
-                log("Dimensions table skipped: no browser is connected")
-            return None
-        from .dimensions import (
-            KrossDimensionsNotAvailable,
-            SIZE_CHART_IMAGE_NAME,
-            capture_kross_dimensions_table,
-        )
-
-        try:
-            dimensions = capture_kross_dimensions_table(
-                self.browser_driver,
-                product.url,
-                destination,
-                timeout=self.timeout,
-            )
-        except KrossDimensionsNotAvailable:
-            if log:
-                log("KROSS product has no dimensions table; continuing without it")
-            return None
-        if log:
-            size_chart = Path(destination).with_name(SIZE_CHART_IMAGE_NAME)
-            suffix = " and separate SIZE/HEIGHT image" if size_chart.is_file() else ""
-            log(
-                f"Captured full dimensions table ({dimensions[0]}x{dimensions[1]} px){suffix}"
-            )
-        return Path(destination)
-
-
-class KrossPimboScanner(PimboBrowserClient):
-    """Scan filtered KROSS products in PIMBO and retain every variant SKU."""
-
-    def __init__(self, driver: Any, *, cancellation: Any = None) -> None:
-        super().__init__(
-            driver,
-            cancellation=cancellation,
-            search_term="kross",
-            expected_brand="kross",
-            run_name="KROSS",
-        )
-
-    def _variant_sku_snapshot(self) -> tuple[str, ...] | None:
-        By = self._by()
-        try:
-            rows = self.driver.find_elements(
-                By.CSS_SELECTOR,
-                "div[role='tabpanel'] table tbody tr[data-slot='table-row']",
-            )
-            if not rows:
-                return None
-            values: list[str] = []
-            for row in rows:
-                cells = row.find_elements(By.CSS_SELECTOR, "td")
-                if not cells:
-                    continue
-                links = cells[0].find_elements(
-                    By.CSS_SELECTOR, "a[href*='/dashboard/variants/']"
-                )
-                sku = normalize_sku(links[0].text if links else cells[0].text)
-                if sku and sku not in values:
-                    values.append(sku)
-            return tuple(values) or None
-        except Exception:
-            return None
-
-    def _open_product(self, row_index: int) -> KrossPimboProduct:
-        snapshot: dict[str, Any] | None = None
-        last_error: BaseException | None = None
-        for _attempt in range(8):
-            self._check_cancelled()
-            try:
-                row, snapshot = self._row_snapshot(row_index)
-                href = str(snapshot.get("row_href") or "")
-                if href:
-                    self.driver.get(href)
-                else:
-                    self.driver.execute_script(
-                        "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();",
-                        row,
-                    )
-                self._wait_until(
-                    lambda: bool(re.search(
-                        r"/dashboard/products/[^/?#]+",
-                        str(self.driver.current_url or ""),
-                    )),
-                    15.0,
-                    "The PIMBO product did not open",
-                )
-                break
-            except Exception as error:
-                last_error = error
-                time.sleep(0.15)
-        else:
-            raise RuntimeError(f"The PIMBO product row kept refreshing: {last_error}")
-
-        def open_variants() -> PimboProductEditor | None:
-            try:
-                editor = PimboProductEditor(self.driver)
-                editor.open_section("variants")
-                return editor
-            except Exception:
-                return None
-
-        self._wait_until(open_variants, 10.0, "The PIMBO Variants section did not open")
-        variants = self._wait_until(
-            self._variant_sku_snapshot,
-            10.0,
-            "The PIMBO variant SKUs did not load",
-        )
-        product_url = str(self.driver.current_url or "")
-        product_id = product_url.rstrip("/").split("/")[-1]
-        return KrossPimboProduct(
-            product_id=product_id,
-            product_name=_clean((snapshot or {}).get("title")),
-            product_url=product_url,
-            visible_code=normalize_sku((snapshot or {}).get("visible_code", "")),
-            variant_skus=unique_skus(variants),
-        )
-
-    def scan_products(
-        self,
-        filters: PimboFilterSpec,
-        *,
-        progress: Callable[[int, int, str], None] | None = None,
-        log: Callable[[str], None] | None = None,
-    ) -> tuple[KrossPimboProduct, ...]:
-        self.apply_filters(filters)
-        product_total, pages = self._totals()
-        found: list[KrossPimboProduct] = []
-        processed = 0
-        if log:
-            log(f"Filtered PIMBO list: {product_total or 'unknown'} KROSS products across {pages} page(s)")
-        for page in range(1, pages + 1):
-            self._check_cancelled()
-            if product_total is not None and processed >= product_total:
-                break
-            self.go_to_page(page)
-            row_count = len(self._wait_for_rows(allow_empty=True))
-            if product_total is not None:
-                # The page input updates before the React table. On the final
-                # page, _wait_for_rows can momentarily see the preceding page's
-                # full row set. Never scan beyond the confirmed filtered total.
-                row_count = min(row_count, max(product_total - processed, 0))
-            for row_index in range(row_count):
-                self._check_cancelled()
-                if progress:
-                    progress(
-                        processed,
-                        product_total or max(processed + row_count, 1),
-                        f"Reading all variants for PIMBO product {processed + 1}",
-                    )
-                try:
-                    product = self._open_product(row_index)
-                    found.append(product)
-                    if log:
-                        log(
-                            f"{product.product_name or product.product_id}: "
-                            f"{len(product.variant_skus)} variant(s)"
-                        )
-                except Exception as error:
-                    try:
-                        _row, snapshot = self._row_snapshot(row_index)
-                    except Exception:
-                        snapshot = {}
-                    failed = KrossPimboProduct(
-                        product_id="",
-                        product_name=_clean(snapshot.get("title")),
-                        product_url="",
-                        visible_code=normalize_sku(snapshot.get("visible_code", "")),
-                        variant_skus=(),
-                        error=str(error),
-                    )
-                    found.append(failed)
-                    if log:
-                        log(f"PIMBO product {processed + 1} skipped: {error}")
-                finally:
-                    self._restore_list(page, filters)
-                processed += 1
-                if progress:
-                    progress(
-                        processed,
-                        product_total or processed,
-                        f"Read variants for {processed} PIMBO product(s)",
-                    )
-        return tuple(found)
-
-
-class KrossPimboClient:
-    """Find a PIMBO product by one of its variant SKUs without altering it."""
-
-    def __init__(self, driver: Any, *, timeout: float = 15.0) -> None:
-        self.driver = driver
-        self.timeout = timeout
-
-    def _wait(self, predicate: Callable[[], Any], message: str, timeout: float | None = None) -> Any:
-        deadline = time.monotonic() + (timeout or self.timeout)
-        error: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                value = predicate()
-                if value:
-                    return value
-            except Exception as caught:
-                error = caught
-            time.sleep(0.15)
-        detail = f": {error}" if error else ""
-        raise RuntimeError(f"{message}{detail}")
-
-    def _safe_click(
-        self,
-        target: Any | Callable[[], Any],
-        message: str,
-        *,
-        attempts: int = 5,
-    ) -> Any:
-        """Retry PIMBO controls replaced or covered by its fixed toolbar."""
-
-        resolve = target if callable(target) else lambda: target
-        last_error: BaseException | None = None
-        for _attempt in range(max(1, attempts)):
-            try:
-                element = resolve()
-                if element is None:
-                    raise RuntimeError("control is not available")
-                try:
-                    self.driver.execute_script(
-                        "arguments[0].scrollIntoView({block:'center', inline:'nearest'});",
-                        element,
-                    )
-                except Exception:
-                    pass
-                try:
-                    element.click()
-                except Exception:
-                    self.driver.execute_script("arguments[0].click();", element)
-                return element
-            except Exception as error:
-                last_error = error
-                time.sleep(0.15)
-        detail = f": {last_error}" if last_error else ""
-        raise RuntimeError(f"{message}{detail}")
-
-    @staticmethod
-    def _visible(elements: Iterable[Any]) -> list[Any]:
-        result: list[Any] = []
-        for element in elements:
-            try:
-                if element.is_displayed():
-                    result.append(element)
-            except Exception:
-                continue
-        return result
-
-    def _ensure_list(self) -> None:
-        from selenium.webdriver.common.by import By
-
-        if "/dashboard/products/" in (self.driver.current_url or ""):
-            if PimboProductEditor(self.driver).is_dirty():
-                raise RuntimeError("The open PIMBO product has unsaved changes")
-        if "/dashboard/products" not in (self.driver.current_url or "") or "/dashboard/products/" in (self.driver.current_url or ""):
-            self.driver.get(PIMBO_PRODUCTS_URL)
-        self._wait(
-            lambda: self._visible(
-                self.driver.find_elements(By.CSS_SELECTOR, "main input[placeholder='Search...']")
-            ),
-            "PIMBO Products did not become ready. Log in and open Products first",
-        )
-
-    def _search_field(self) -> Any | None:
-        from selenium.webdriver.common.by import By
-
-        return next(
-            iter(self._visible(self.driver.find_elements(
-                By.CSS_SELECTOR, "main input[placeholder='Search...']"
-            ))),
-            None,
-        )
-
-    def _set_search(self, sku: str) -> None:
-        from selenium.webdriver.common.keys import Keys
-
-        field = self._wait(
-            lambda: self._search_field(),
-            "PIMBO search field was not found",
-        )
-        first_field = [field]
-
-        def current_field() -> Any:
-            if first_field:
-                return first_field.pop()
-            return self._search_field()
-
-        field = self._safe_click(
-            current_field,
-            "The PIMBO SKU search field remained covered",
-        )
-        field.send_keys(Keys.CONTROL, "a")
-        field.send_keys(sku)
-        field.send_keys(Keys.ENTER)
-        self._wait(
-            lambda: _clean(self._search_field().get_attribute("value")).casefold() == sku.casefold(),
-            "PIMBO SKU search was not applied",
-            6.0,
-        )
-        time.sleep(0.35)
-
-    def _rows(self) -> list[Any]:
-        from selenium.webdriver.common.by import By
-
-        return self._visible(self.driver.find_elements(
-            By.CSS_SELECTOR, "main table tbody tr[data-slot='table-row']"
-        ))
-
-    def _row_info(self, row: Any) -> tuple[str, str, str]:
-        from selenium.webdriver.common.by import By
-
-        links = row.find_elements(By.CSS_SELECTOR, "a[href*='/dashboard/products/']")
-        href = links[0].get_attribute("href") if links else ""
-        titles = row.find_elements(By.CSS_SELECTOR, "span.font-medium[title]")
-        title = _clean(titles[0].get_attribute("title") if titles else "")
-        code = _clean((row.find_elements(By.CSS_SELECTOR, "span.font-mono") or [row])[0].text)
-        return href, title, code
-
-    def _open_product_row(
-        self,
-        row_index: int,
-        href: str,
-        title: str,
-        code: str,
-    ) -> None:
-        """Open a PIMBO result whose current UI may not contain an anchor."""
-
-        if href:
-            self.driver.get(href)
-            return
-
-        normalized_code = normalize_sku(code)
-        normalized_title = _clean(title).casefold()
-        deadline = time.monotonic() + max(1.0, min(self.timeout, 6.0))
-        last_error: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                rows = self._rows()
-                target = None
-                for row in rows:
-                    _href, row_title, row_code = self._row_info(row)
-                    if normalized_code and normalize_sku(row_code) == normalized_code:
-                        target = row
-                        break
-                    if normalized_title and _clean(row_title).casefold() == normalized_title:
-                        target = row
-                        break
-                if (
-                    target is None
-                    and not normalized_code
-                    and not normalized_title
-                    and row_index < len(rows)
-                ):
-                    target = rows[row_index]
-                if target is None:
-                    raise RuntimeError("The matching PIMBO product row disappeared")
-                self.driver.execute_script(
-                    "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();",
-                    target,
-                )
-                return
-            except Exception as error:
-                # PIMBO replaces search rows while React applies the query. A
-                # failed reference must be discarded, not clicked again.
-                last_error = error
-                time.sleep(0.15)
-        detail = f": {last_error}" if last_error else ""
-        raise RuntimeError(f"The matching PIMBO product row could not be opened{detail}")
-
-    def _candidate_snapshots(self) -> list[tuple[int, str, str, str]]:
-        deadline = time.monotonic() + max(1.0, min(self.timeout, 6.0))
-        last_error: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                return [
-                    (index, *self._row_info(row))
-                    for index, row in enumerate(self._rows())
-                ]
-            except Exception as error:
-                last_error = error
-                time.sleep(0.15)
-        detail = f": {last_error}" if last_error else ""
-        raise RuntimeError(f"PIMBO search results kept refreshing{detail}")
-
-    @staticmethod
-    def _candidate_signature(
-        candidates: Iterable[tuple[int, str, str, str]],
-    ) -> tuple[tuple[str, str, str], ...]:
-        return tuple(
-            (str(href or ""), _clean(title), normalize_sku(code))
-            for _index, href, title, code in candidates
-        )
-
-    def _wait_for_fresh_candidates(
-        self,
-        previous_signature: tuple[tuple[str, str, str], ...] | None,
-    ) -> list[tuple[int, str, str, str]]:
-        """Wait past React's previous-query rows before opening a result."""
-
-        deadline = time.monotonic() + max(1.5, min(self.timeout, 6.0))
-        started = time.monotonic()
-        last_signature: tuple[tuple[str, str, str], ...] | None = None
-        stable_since = started
-        latest: list[tuple[int, str, str, str]] = []
-        while time.monotonic() < deadline:
-            latest = self._candidate_snapshots()
-            signature = self._candidate_signature(latest)
-            now = time.monotonic()
-            if signature != last_signature:
-                last_signature = signature
-                stable_since = now
-            changed_from_previous = (
-                previous_signature is None or signature != previous_signature
-            )
-            if changed_from_previous and now - stable_since >= 0.3:
-                return latest
-            # The same PIMBO product can legitimately match two of its variant
-            # SKUs, so unchanged rows are allowed after a short refresh window.
-            if now - started >= 1.5 and now - stable_since >= 0.3:
-                return latest
-            time.sleep(0.15)
-        return latest
-
-    def _variant_skus(self, expected_sku: str = "") -> set[str] | None:
-        from selenium.webdriver.common.by import By
-
-        try:
-            values: set[str] = set()
-            rows = self.driver.find_elements(
-                By.CSS_SELECTOR,
-                "div[role='tabpanel'] table tbody tr[data-slot='table-row']",
-            )
-            for row in rows:
-                if not row.is_displayed():
-                    continue
-                cells = row.find_elements(By.CSS_SELECTOR, "td")
-                if not cells:
-                    continue
-                links = cells[0].find_elements(
-                    By.CSS_SELECTOR, "a[href*='/dashboard/variants/']"
-                )
-                raw = str(links[0].text if links else cells[0].text).replace("\xa0", " ")
-                for line in raw.splitlines():
-                    value = normalize_sku(line)
-                    if value:
-                        values.add(value)
-            for item in self.driver.find_elements(
-                By.CSS_SELECTOR, "main a[href*='/dashboard/variants/']"
-            ):
-                if item.is_displayed():
-                    raw = str(item.text or "").replace("\xa0", " ")
-                    for line in raw.splitlines():
-                        value = normalize_sku(line)
-                        if value:
-                            values.add(value)
-            return values or None
-        except Exception:
-            # Never expose a stale WebElement to the next poll.
-            return None
-
-    def find_by_variant_sku(self, sku: str) -> KrossMatch:
-        from selenium.webdriver.common.by import By
-
-        sku = normalize_sku(sku)
-        self._ensure_list()
-        saw_candidates = False
-        navigation_error = None
-        for _search_attempt in range(3):
-            try:
-                previous_field = self._search_field()
-                previous_value = _clean(
-                    previous_field.get_attribute("value") if previous_field else ""
-                )
-            except Exception:
-                previous_value = ""
-            previous_candidates = self._candidate_snapshots()
-            previous_signature = (
-                self._candidate_signature(previous_candidates)
-                if previous_value.casefold() != sku.casefold()
-                else None
-            )
-            self._set_search(sku)
-            candidates = self._wait_for_fresh_candidates(previous_signature)
-            if not candidates:
-                continue
-            saw_candidates = True
-            candidates.sort(key=lambda item: normalize_sku(item[3]) != sku)
-            for candidate_index, (row_index, href, title, code) in enumerate(candidates):
-                matched_product = False
-                try:
-                    try:
-                        self._open_product_row(row_index, href, title, code)
-                        self._wait(
-                            lambda: "/dashboard/products/" in (self.driver.current_url or ""),
-                            "PIMBO product did not open",
-                        )
-                    except RuntimeError as error:
-                        # Discard the stale search snapshot and search the SKU
-                        # again instead of failing the product immediately.
-                        navigation_error = error
-                        continue
-
-                    def open_variants() -> PimboProductEditor:
-                        editor = PimboProductEditor(self.driver)
-                        editor.open_section("variants")
-                        return editor
-
-                    editor = self._wait(
-                        open_variants,
-                        "PIMBO Variants did not become ready",
-                        8.0,
-                    )
-                    try:
-                        variant_skus = self._wait(
-                            lambda: (
-                                values
-                                if (values := self._variant_skus(sku)) is not None
-                                and sku in values
-                                else None
-                            ),
-                            f"PIMBO variant SKU {sku} did not become ready",
-                            8.0,
-                        )
-                    except RuntimeError:
-                        variant_skus = set()
-                    if sku in variant_skus:
-                        product_url = str(self.driver.current_url or "")
-                        product_match = re.search(
-                            r"/dashboard/products/([^/?#]+)", product_url
-                        )
-                        product_id = product_match.group(1) if product_match else ""
-                        # Keep the verified product open. The upload service can
-                        # continue in this same editor without an unnecessary
-                        # round-trip to Products and back into the product.
-                        matched_product = True
-                        return KrossMatch(
-                            sku=sku,
-                            status="pimbo_found",
-                            pimbo_product_id=product_id,
-                            pimbo_product_name=editor.product_name() or title,
-                            pimbo_product_url=product_url,
-                        )
-                finally:
-                    if (
-                        not matched_product
-                        and "/dashboard/products/" in (self.driver.current_url or "")
-                    ):
-                        self.driver.get(PIMBO_PRODUCTS_URL)
-                        self._wait(
-                            lambda: self._visible(self.driver.find_elements(
-                                By.CSS_SELECTOR, "main input[placeholder='Search...']"
-                            )),
-                            "PIMBO did not return to Products",
-                        )
-                        if candidate_index < len(candidates) - 1:
-                            self._set_search(sku)
-                            self._wait_for_fresh_candidates(None)
-            self._ensure_list()
-        if navigation_error is not None:
-            raise RuntimeError(f"PIMBO product could not be opened after retrying the SKU search: {navigation_error}")
-        if not saw_candidates:
-            return KrossMatch(sku, "pimbo_not_found", note="No PIMBO product matches this SKU")
-        return KrossMatch(sku, "pimbo_not_found", note="SKU was not found in the PIMBO product variants")
+from .table_packages import validate_table_package
 
 
 class KrossAutomationService(SupplierUploadWorkflow):
@@ -1373,26 +72,122 @@ class KrossAutomationService(SupplierUploadWorkflow):
     workflow_options_type = KrossWorkflowOptions
     upload_result_type = KrossUploadResult
     product_data_type = KrossProductData
+    # Name/size pre-fill must not move or clear existing component values.
+    specification_value_migrations = ()
+    replace_geometry_images = True
+    replace_size_table_images = True
+
+    def refresh_local_tables(self, matches, *, progress=None, cancelled=None):
+        """Refresh every legacy pair before allowing any PIMBO table removal.
+
+        Current verified pairs are reusable after a stopped/failed repair. Source
+        descriptions, specifications, photos and package identities are untouched.
+        """
+        # A repair can contain just one local package. The ordinary one-product
+        # uploader may reuse pending edits, but its source-download pass cannot
+        # safely navigate away from an editor with unsaved changes.
+        self.prepare_upload_batch((None, None), progress=progress)
+        failures = []
+        for index, match in enumerate(matches, start=1):
+            if cancelled and cancelled():
+                raise RuntimeError("KROSS table repair was stopped before uploading")
+            if progress:
+                progress(f"Redownloading tables {index}/{len(matches)} — {match.sku}")
+            try:
+                folder = Path(match.local_folder)
+                saved, product = self._read_package(folder)
+                url = (
+                    (product.url if product else "")
+                    or (saved.kross_url if saved else "")
+                    or match.kross_url
+                )
+                if not product or not KrossPublicCatalog._hosted_by_kross(url):
+                    raise ValueError("The local package has no verified KROSS source URL")
+                try:
+                    validate_table_package(folder, url)
+                except ValueError:
+                    captured = self.public_catalog.capture_dimensions(
+                        product, folder / self.geometry_name, log=progress
+                    )
+                    if captured is None:
+                        raise ValueError(
+                            "KROSS did not publish a replacement table; existing PIMBO tables were kept"
+                        )
+                    validate_table_package(folder, url)
+                else:
+                    if progress:
+                        progress(
+                            f"{match.sku}: complete table pair already downloaded and verified"
+                        )
+            except Exception as error:
+                failures.append(f"{match.sku}: {error}")
+                if progress:
+                    progress(f"Table refresh failed — {match.sku}: {error}")
+        if failures:
+            raise PimAutomationError(
+                "No PIMBO tables were replaced because table downloads failed: "
+                + "; ".join(failures)
+            )
+
+    def validate_product_sources(self, product, selected):
+        if not (selected.geometry or selected.size_tables):
+            return
+        target = self._upload_target
+        if target.local_folder:
+            try:
+                validate_table_package(
+                    Path(target.local_folder),
+                    (product.url if product else "") or target.kross_url,
+                )
+            except ValueError as error:
+                raise PimAutomationError(str(error)) from error
 
     def upload_and_save(self, match, output_root=None, *, options=None, progress=None):
         from Utilities.UploadResultsReport import result_record
-        from tools.orbea_automation.checkpoint import atomic_write_json
+
         selected = options or KrossWorkflowOptions()
+        if (selected.geometry or selected.size_tables) and not selected.save:
+            raise ValueError(
+                "KROSS table replacement requires Save so the new attachments can be verified"
+            )
         self._upload_target = match
+
         def persist(result):
-            folder = Path(result.match.local_folder) if result.match.local_folder else Path(output_root) / sku_folder_name(result.match.sku) if output_root else None
+            folder = (
+                Path(result.match.local_folder)
+                if result.match.local_folder
+                else Path(output_root) / sku_folder_name(result.match.sku)
+                if output_root
+                else None
+            )
             if folder is not None and folder.is_dir():
                 try:
-                    atomic_write_json(folder / "kross-upload-result.json", result_record(result))
+                    atomic_write_json(
+                        folder / "kross-upload-result.json", result_record(result)
+                    )
                 except OSError as error:
                     if progress:
                         progress(f"Could not write the local upload result: {error}")
+
         try:
-            result = super().upload_and_save(match, output_root, options=selected, progress=progress)
+            result = super().upload_and_save(
+                match, output_root, options=selected, progress=progress
+            )
         except Exception as error:
             target = getattr(self, "_upload_target", match)
-            persist(KrossUploadResult(target, PimPreparationResult(target.sku, target.pimbo_product_id,
-                status=PimPreparationStatus.FAILED, final_url=target.pimbo_product_url, error=str(error)), options=selected))
+            persist(
+                KrossUploadResult(
+                    target,
+                    PimPreparationResult(
+                        target.sku,
+                        target.pimbo_product_id,
+                        status=PimPreparationStatus.FAILED,
+                        final_url=target.pimbo_product_url,
+                        error=str(error),
+                    ),
+                    options=selected,
+                )
+            )
             raise
         persist(result)
         return result
@@ -1433,6 +228,15 @@ class KrossAutomationService(SupplierUploadWorkflow):
 
     def discover_filter_options(self) -> PimboFilterOptions:
         return self.pimbo_scanner_factory(self.pimbo_driver).discover_filter_options()
+
+    def _open_editor(self, match):
+        claim = getattr(self, "_parallel_product_claim", None)
+        product_id = match.pimbo_product_id or self._pimbo_product_id(
+            match.pimbo_product_url
+        )
+        if claim is not None and not claim(product_id):
+            raise PimAutomationError("Another browser already owns this PIMBO product")
+        return super()._open_editor(match)
 
     @staticmethod
     def _package_folder(output_root: Path, sku: str) -> Path:
@@ -1489,7 +293,9 @@ class KrossAutomationService(SupplierUploadWorkflow):
         return target
 
     @staticmethod
-    def _read_package(folder: Path) -> tuple[KrossMatch | None, KrossProductData | None]:
+    def _read_package(
+        folder: Path,
+    ) -> tuple[KrossMatch | None, KrossProductData | None]:
         target = Path(folder) / KROSS_METADATA_NAME
         if not target.is_file():
             return None, None
@@ -1499,25 +305,44 @@ class KrossAutomationService(SupplierUploadWorkflow):
         description_file = Path(folder) / KROSS_DESCRIPTION_NAME
         specifications_file = Path(folder) / KROSS_SPECIFICATIONS_NAME
         if not product_data.get("description_html") and description_file.is_file():
-            product_data["description_html"] = description_file.read_text(encoding="utf-8")
-        if not product_data.get("specification_text") and specifications_file.is_file():
-            product_data["specification_text"] = specifications_file.read_text(encoding="utf-8")
+            product_data["description_html"] = description_file.read_text(
+                encoding="utf-8"
+            )
+        if (
+            not product_data.get("specification_text")
+            and specifications_file.is_file()
+        ):
+            product_data["specification_text"] = specifications_file.read_text(
+                encoding="utf-8"
+            )
         if "variant_skus" in match_data:
             match_data["variant_skus"] = tuple(match_data.get("variant_skus") or ())
         for tuple_field in ("image_urls", "variant_skus"):
             if tuple_field in product_data:
                 product_data[tuple_field] = tuple(product_data.get(tuple_field) or ())
-        match = KrossMatch(**{
-            name: match_data[name]
-            for name in KrossMatch.__dataclass_fields__
-            if name in match_data
-        }) if match_data else None
-        product = KrossProductData(**{
-            name: product_data.get(
-                name, () if name in {"image_urls", "variant_skus"} else ""
+        match = (
+            KrossMatch(
+                **{
+                    name: match_data[name]
+                    for name in KrossMatch.__dataclass_fields__
+                    if name in match_data
+                }
             )
-            for name in KrossProductData.__dataclass_fields__
-        }) if product_data else None
+            if match_data
+            else None
+        )
+        product = (
+            KrossProductData(
+                **{
+                    name: product_data.get(
+                        name, () if name in {"image_urls", "variant_skus"} else ""
+                    )
+                    for name in KrossProductData.__dataclass_fields__
+                }
+            )
+            if product_data
+            else None
+        )
         return match, product
 
     @classmethod
@@ -1526,40 +351,52 @@ class KrossAutomationService(SupplierUploadWorkflow):
         if not root.is_dir():
             return KrossDiscoveryResult(())
         matches: list[KrossMatch] = []
-        for folder in sorted((item for item in root.iterdir() if item.is_dir()), key=lambda item: item.name):
+        for folder in sorted(
+            (item for item in root.iterdir() if item.is_dir()),
+            key=lambda item: item.name,
+        ):
+            # Run diagnostics live alongside SKU folders, but are not products.
+            if folder.name.casefold() == "upload-reports":
+                continue
             sku = normalize_sku(folder.name)
             if not sku:
                 continue
             try:
                 saved, _product = cls._read_package(folder)
             except Exception as error:
-                matches.append(KrossMatch(
-                    sku=sku,
-                    status="local_ready",
-                    variant_skus=(sku,),
-                    local_folder=str(folder),
-                    note=(
-                        f"Loaded local SKU folder, but {KROSS_METADATA_NAME} is invalid: {error}. "
-                        "Photo/brand/family stages can still run."
-                    ),
-                ))
+                matches.append(
+                    KrossMatch(
+                        sku=sku,
+                        status="local_ready",
+                        variant_skus=(sku,),
+                        local_folder=str(folder),
+                        note=(
+                            f"Loaded local SKU folder, but {KROSS_METADATA_NAME} is invalid: {error}. "
+                            "Photo/brand/family stages can still run."
+                        ),
+                    )
+                )
                 continue
             if saved is None:
-                matches.append(KrossMatch(
+                matches.append(
+                    KrossMatch(
+                        sku=sku,
+                        status="local_ready",
+                        variant_skus=(sku,),
+                        local_folder=str(folder),
+                        note="Loaded local SKU folder; source metadata is not available",
+                    )
+                )
+                continue
+            matches.append(
+                replace(
+                    saved,
                     sku=sku,
                     status="local_ready",
-                    variant_skus=(sku,),
                     local_folder=str(folder),
-                    note="Loaded local SKU folder; source metadata is not available",
-                ))
-                continue
-            matches.append(replace(
-                saved,
-                sku=sku,
-                status="local_ready",
-                local_folder=str(folder),
-                note="Loaded from the local KROSS package",
-            ))
+                    note="Loaded from the local KROSS package",
+                )
+            )
         return KrossDiscoveryResult(tuple(matches))
 
     def collect_filtered(
@@ -1627,7 +464,9 @@ class KrossAutomationService(SupplierUploadWorkflow):
                 progress(index - 1, total, f"Collecting KROSS data for {target.label}")
             try:
                 if target.url and not KrossPublicCatalog._hosted_by_kross(target.url):
-                    raise ValueError("Only public https://kross.pl product URLs are supported")
+                    raise ValueError(
+                        "Only public https://kross.pl product URLs are supported"
+                    )
                 product: KrossProductData | None = None
                 kross_url = target.url
                 kross_name = ""
@@ -1638,16 +477,19 @@ class KrossAutomationService(SupplierUploadWorkflow):
                     # URL-only entries need the page metadata to derive the SKU.
                     # Explicit SKU/URL pairs can skip this fetch when only the
                     # dimensions stage is requested.
-                    if not matched_sku or any((
-                        selected.product_photos,
-                        selected.description_source,
-                        selected.specifications_source,
-                    )):
+                    if not matched_sku or any(
+                        (
+                            selected.product_photos,
+                            selected.description_source,
+                            selected.specifications_source,
+                        )
+                    ):
                         product = self.public_catalog.fetch_product(kross_url)
                         kross_url = product.url
                         kross_name = product.name
                     page_variant_skus = tuple(
-                        sku for sku in (product.variant_skus if product is not None else ())
+                        sku
+                        for sku in (product.variant_skus if product is not None else ())
                         if is_kross_variant_sku(sku)
                     )
                     if not matched_sku and page_variant_skus:
@@ -1660,22 +502,28 @@ class KrossAutomationService(SupplierUploadWorkflow):
                 else:
                     if log:
                         log(f"Searching KROSS for pasted SKU {matched_sku}")
-                    kross_url, kross_name = self.public_catalog.find_product_url(matched_sku)
+                    kross_url, kross_name = self.public_catalog.find_product_url(
+                        matched_sku
+                    )
                     if not kross_url:
-                        matches.append(KrossMatch(
-                            sku=matched_sku,
-                            status="kross_not_found",
-                            variant_skus=(matched_sku,),
-                            note="Pasted SKU was not found on kross.pl",
-                        ))
+                        matches.append(
+                            KrossMatch(
+                                sku=matched_sku,
+                                status="kross_not_found",
+                                variant_skus=(matched_sku,),
+                                note="Pasted SKU was not found on kross.pl",
+                            )
+                        )
                         if progress:
                             progress(index, total, f"No KROSS page for {matched_sku}")
                         continue
 
-                variants = unique_skus((
-                    matched_sku,
-                    *(page_variant_skus if kross_url and product is not None else ()),
-                ))
+                variants = unique_skus(
+                    (
+                        matched_sku,
+                        *(page_variant_skus if kross_url and product is not None else ()),
+                    )
+                )
                 pimbo = KrossPimboProduct(
                     product_id="",
                     product_name="",
@@ -1697,13 +545,15 @@ class KrossAutomationService(SupplierUploadWorkflow):
                 if progress:
                     progress(index, total, f"Collected {matched_sku}")
             except Exception as error:
-                matches.append(KrossMatch(
-                    sku=matched_sku or target.url,
-                    status="error",
-                    kross_url=target.url,
-                    variant_skus=(matched_sku,) if matched_sku else (),
-                    note=str(error),
-                ))
+                matches.append(
+                    KrossMatch(
+                        sku=matched_sku or target.url,
+                        status="error",
+                        kross_url=target.url,
+                        variant_skus=(matched_sku,) if matched_sku else (),
+                        note=str(error),
+                    )
+                )
                 if progress:
                     progress(index, total, f"Could not collect {target.label}")
         return KrossDiscoveryResult(tuple(matches))
@@ -1721,17 +571,23 @@ class KrossAutomationService(SupplierUploadWorkflow):
         matches: list[KrossMatch] = []
         total = len(products)
         for index, pimbo in enumerate(products, start=1):
-            product_label = pimbo.product_name or pimbo.product_id or pimbo.visible_code
+            product_label = (
+                pimbo.product_name or pimbo.product_id or pimbo.visible_code
+            )
             if progress:
-                progress(index - 1, total, f"Searching KROSS variants for {product_label}")
+                progress(
+                    index - 1, total, f"Searching KROSS variants for {product_label}"
+                )
             if pimbo.error:
-                matches.append(KrossMatch(
-                    sku=pimbo.visible_code,
-                    status="error",
-                    pimbo_product_name=pimbo.product_name,
-                    variant_skus=pimbo.variant_skus,
-                    note=pimbo.error,
-                ))
+                matches.append(
+                    KrossMatch(
+                        sku=pimbo.visible_code,
+                        status="error",
+                        pimbo_product_name=pimbo.product_name,
+                        variant_skus=pimbo.variant_skus,
+                        note=pimbo.error,
+                    )
+                )
                 continue
             matched_sku = ""
             kross_url = ""
@@ -1747,15 +603,21 @@ class KrossAutomationService(SupplierUploadWorkflow):
                     matched_sku = sku
                     break
             if not matched_sku:
-                matches.append(KrossMatch(
-                    sku=pimbo.variant_skus[0] if pimbo.variant_skus else pimbo.visible_code,
-                    status="kross_not_found",
-                    pimbo_product_id=pimbo.product_id,
-                    pimbo_product_name=pimbo.product_name,
-                    pimbo_product_url=pimbo.product_url,
-                    variant_skus=pimbo.variant_skus,
-                    note=f"None of {len(pimbo.variant_skus)} variant SKU(s) was found on kross.pl",
-                ))
+                matches.append(
+                    KrossMatch(
+                        sku=(
+                            pimbo.variant_skus[0]
+                            if pimbo.variant_skus
+                            else pimbo.visible_code
+                        ),
+                        status="kross_not_found",
+                        pimbo_product_id=pimbo.product_id,
+                        pimbo_product_name=pimbo.product_name,
+                        pimbo_product_url=pimbo.product_url,
+                        variant_skus=pimbo.variant_skus,
+                        note=f"None of {len(pimbo.variant_skus)} variant SKU(s) was found on kross.pl",
+                    )
+                )
                 if progress:
                     progress(index, total, f"No KROSS page for {product_label}")
                 continue
@@ -1768,6 +630,36 @@ class KrossAutomationService(SupplierUploadWorkflow):
         return KrossDiscoveryResult(tuple(matches))
 
     def _collect_resolved_product(
+        self,
+        pimbo,
+        matched_sku,
+        kross_url,
+        kross_name,
+        root,
+        selected,
+        *,
+        log=None,
+        fetched_product=None,
+    ):
+        locks = getattr(self, "collection_package_locks", None)
+        guard = (
+            locks.hold(self._package_folder(root, matched_sku))
+            if locks
+            else nullcontext()
+        )
+        with guard:
+            return self._collect_resolved_package(
+                pimbo,
+                matched_sku,
+                kross_url,
+                kross_name,
+                root,
+                selected,
+                log=log,
+                fetched_product=fetched_product,
+            )
+
+    def _collect_resolved_package(
         self,
         pimbo: KrossPimboProduct,
         matched_sku: str,
@@ -1782,23 +674,30 @@ class KrossAutomationService(SupplierUploadWorkflow):
         folder = self._package_folder(root, matched_sku)
         folder.mkdir(parents=True, exist_ok=True)
         warnings: list[str] = []
-        needs_page_data = any((
-            selected.product_photos,
-            selected.description_source,
-            selected.specifications_source,
-        ))
+        needs_page_data = any(
+            (
+                selected.product_photos,
+                selected.description_source,
+                selected.specifications_source,
+            )
+        )
         product = KrossProductData(kross_url, kross_name, "", "", ())
         if fetched_product is not None:
             product = replace(
                 fetched_product,
                 description_html=(
-                    fetched_product.description_html if selected.description_source else ""
+                    fetched_product.description_html
+                    if selected.description_source
+                    else ""
                 ),
                 specification_text=(
                     fetched_product.specification_text
-                    if selected.specifications_source else ""
+                    if selected.specifications_source
+                    else ""
                 ),
-                image_urls=fetched_product.image_urls if selected.product_photos else (),
+                image_urls=(
+                    fetched_product.image_urls if selected.product_photos else ()
+                ),
             )
         elif needs_page_data:
             try:
@@ -1809,7 +708,9 @@ class KrossAutomationService(SupplierUploadWorkflow):
                         fetched.description_html if selected.description_source else ""
                     ),
                     specification_text=(
-                        fetched.specification_text if selected.specifications_source else ""
+                        fetched.specification_text
+                        if selected.specifications_source
+                        else ""
                     ),
                     image_urls=fetched.image_urls if selected.product_photos else (),
                 )
@@ -1817,7 +718,9 @@ class KrossAutomationService(SupplierUploadWorkflow):
                 warnings.append(f"KROSS product data: {error}")
         if selected.product_photos:
             try:
-                downloaded = self.public_catalog.download_images(product, folder, log=log)
+                downloaded = self.public_catalog.download_images(
+                    product, folder, log=log
+                )
                 if not downloaded:
                     warnings.append("No KROSS product photos were downloaded")
             except Exception as error:
@@ -1870,19 +773,23 @@ class KrossAutomationService(SupplierUploadWorkflow):
                     continue
                 kross_url, kross_name = self.public_catalog.find_product_url(sku)
                 if not kross_url:
-                    matches.append(replace(
-                        pimbo,
-                        status="kross_not_found",
-                        note="SKU was found in PIMBO but is not sold on kross.pl",
-                    ))
+                    matches.append(
+                        replace(
+                            pimbo,
+                            status="kross_not_found",
+                            note="SKU was found in PIMBO but is not sold on kross.pl",
+                        )
+                    )
                     continue
-                matches.append(replace(
-                    pimbo,
-                    status="found",
-                    kross_product_name=kross_name,
-                    kross_url=kross_url,
-                    note="Ready to prepare",
-                ))
+                matches.append(
+                    replace(
+                        pimbo,
+                        status="found",
+                        kross_product_name=kross_name,
+                        kross_url=kross_url,
+                        note="Ready to prepare",
+                    )
+                )
             except Exception as error:
                 matches.append(KrossMatch(sku, "error", note=str(error)))
             finally:
@@ -1897,3 +804,43 @@ class KrossAutomationService(SupplierUploadWorkflow):
         if product.name:
             return f"<p>{html.escape(product.name)}</p>"
         raise PimAutomationError("KROSS product has no usable description")
+
+
+__all__ = [
+    "IMAGE_SUFFIXES",
+    "KROSS_DESCRIPTION_NAME",
+    "KROSS_HOME_URL",
+    "KROSS_METADATA_NAME",
+    "KROSS_SPECIFICATIONS_NAME",
+    "KrossAutomationService",
+    "KrossCollectionOptions",
+    "KrossCollectionTarget",
+    "KrossDiscoveryResult",
+    "KrossMatch",
+    "KrossPimboClient",
+    "KrossPimboProduct",
+    "KrossPimboScanner",
+    "KrossProductData",
+    "KrossPublicCatalog",
+    "KrossSpecificationPlan",
+    "KrossUploadResult",
+    "KrossWorkflowOptions",
+    "MIN_KROSS_PRODUCT_PHOTO_LONG_EDGE",
+    "PIMBO_PRODUCTS_URL",
+    "PRODUCT_PHOTO_UPLOAD_BATCH_PAUSE_SECONDS",
+    "PRODUCT_PHOTO_UPLOAD_BATCH_SIZE",
+    "PimAiStepResult",
+    "PimAutomationError",
+    "PimPreparationResult",
+    "PimPreparationStatus",
+    "PimboBrowserClient",
+    "PimboFilterOptions",
+    "PimboFilterSpec",
+    "PimboProductEditor",
+    "_clean",
+    "build_kross_specification_plan",
+    "is_kross_variant_sku",
+    "normalize_sku",
+    "parse_collection_targets",
+    "unique_skus",
+]

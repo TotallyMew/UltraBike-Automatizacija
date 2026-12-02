@@ -62,10 +62,13 @@ class UpdateService:
 
     def check(self, interactive: bool = True) -> None:
         main = self.main
+        existing = getattr(main, "_update_worker", None)
+        if existing is not None and existing.isRunning():
+            return
         url = str(main.settings.get("update_manifest_url", "") or "").strip()
         if not url:
             if interactive:
-                self._show_error("Update manifest URL is not configured")
+                self._show_error(main.i18n.tr("update.error.no_url"))
             return
         worker = _UpdateCheckWorker(url)
         worker.completed.connect(
@@ -73,13 +76,20 @@ class UpdateService:
                 ok, manifest, error, interactive
             )
         )
+        worker.finished.connect(worker.deleteLater)
         worker.start()
         main._update_worker = worker
 
     def _checked(self, ok: bool, manifest, error: str, interactive: bool) -> None:
         main = self.main
         if not ok:
-            self._show_error(error or "Failed to check for updates")
+            if interactive:
+                self._show_error(error or main.i18n.tr("update.error.check_failed"))
+            elif getattr(main, "logger", None) is not None:
+                try:
+                    main.logger.log("UpdateService", f"Background update check skipped: {error}")
+                except Exception:
+                    pass
             return
         if not is_newer_version(get_app_version("0.0.0"), manifest.version):
             if interactive:
@@ -102,17 +112,21 @@ class UpdateService:
 
     def download_and_install(self, manifest) -> None:
         main = self.main
+        existing = getattr(main, "_update_worker", None)
+        if existing is not None and existing.isRunning():
+            return
         main._show_loading(main.i18n.tr("update.downloading"))
         worker = _DownloadWorker(manifest)
         worker.completed.connect(self._downloaded)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
         main._update_worker = worker
 
     def _downloaded(self, ok: bool, path: str, error: str) -> None:
         main = self.main
         if not ok:
-            main._show_loading("")
-            self._show_error(error or "Failed to download update")
+            main._hide_loading()
+            self._show_error(error or main.i18n.tr("update.error.download_failed"))
             return
         try:
             run_installer(path, silent=True)
@@ -122,10 +136,12 @@ class UpdateService:
                     os.remove(path)
             except OSError:
                 pass
-            main._show_loading("")
+            main._hide_loading()
             self._show_error(str(launch_error))
             return
-        QTimer.singleShot(500, QApplication.instance().quit)
+        # Route through MainWindow.close() so workers, Selenium drivers, and
+        # settings shut down cleanly before the installer replaces files.
+        QTimer.singleShot(500, main.close)
 
     def _show_error(self, message: str) -> None:
         InfoBar.error(

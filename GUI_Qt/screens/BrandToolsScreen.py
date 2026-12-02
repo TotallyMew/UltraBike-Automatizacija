@@ -1,29 +1,47 @@
 """Brand-specific tools grouped in guarded, tabbed workspaces."""
-from PySide6.QtCore import QThread, QTimer
+import weakref
+
+from PySide6.QtCore import QThread
 from PySide6.QtWidgets import QVBoxLayout
 from qfluentwidgets import TitleLabel, CaptionLabel, InfoBar
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
 from GUI_Qt.widgets.workspace import WorkspaceTabs
 from GUI_Qt.widgets.workspace import bind_text, connect_signal
 from GUI_Qt.styles.screen_theme import PAGE_MARGINS, PAGE_SPACING, apply_screen_theme
-from GUI_Qt.layouts.tools import arrange_table_tool, arrange_image_tool
 
 
 class _GuardedBrandPanel:
+    USES_MAIN_DRIVER = True
+
     def __init__(self, main, host):
         self.workspace_host = host
-        super().__init__(main)
+        super().__init__(main, embedded=True)
 
     def _launch(self, action):
         host = self.workspace_host
         if any(worker not in vars(self).values() for worker in host.iter_workers()):
             InfoBar.warning(title=self.main.i18n.tr("common.warning"),
-                content=self.main.i18n.tr("kross.browser.busy"), parent=host)
+                content=self.main.i18n.tr("browser.busy"), parent=host)
             return
-        result = action()
+        acquired_lease = False
+        if self.USES_MAIN_DRIVER and not any(host.iter_workers()):
+            acquire = getattr(self.main, "try_acquire_browser_lease", None)
+            if callable(acquire) and not acquire(host):
+                InfoBar.warning(title=self.main.i18n.tr("common.warning"),
+                    content=self.main.i18n.tr("browser.busy"), parent=host)
+                return
+            acquired_lease = True
+        try:
+            result = action()
+        except Exception:
+            if acquired_lease:
+                host._release_browser_lease()
+            raise
+        workers = list(host.iter_workers())
+        if not workers and acquired_lease:
+            host._release_browser_lease()
+        host._track_workers(workers)
         host._update_tab_guard()
-        for worker in host.iter_workers():
-            worker.finished.connect(host._update_tab_guard)
         return result
 
     def _on_start_stop(self):
@@ -35,7 +53,7 @@ class _GuardedBrandPanel:
     def _preview_variants(self):
         if any(self.workspace_host.iter_workers()):
             InfoBar.warning(title=self.main.i18n.tr("common.warning"),
-                content=self.main.i18n.tr("kross.browser.busy"), parent=self.workspace_host)
+                content=self.main.i18n.tr("browser.busy"), parent=self.workspace_host)
             return
         return self._launch(super()._preview_variants)
 
@@ -62,15 +80,21 @@ class BrandToolsScreen(ResponsiveWidget):
         self.tabs.setDocumentMode(True)
         self.panels = tuple(panel_type(self.main, self) for panel_type in self.PANEL_TYPES)
         for panel, label in zip(self.panels, self.LABELS):
-            panel.setProperty("embeddedWorkspace", True)
-            (arrange_image_tool if self.IMAGE_TOOLS else arrange_table_tool)(panel)
             self.tabs.addTab(panel, label)
         layout.addWidget(self.tabs, 1)
         apply_screen_theme(self, type(self).__name__)
-        self._worker_watch = QTimer(self)
-        self._worker_watch.setInterval(200)
-        self._worker_watch.timeout.connect(self._update_tab_guard)
-        self._worker_watch.start()
+        self._watched_workers: weakref.WeakSet[QThread] = weakref.WeakSet()
+
+    def _track_workers(self, workers) -> None:
+        for worker in workers:
+            if worker not in self._watched_workers:
+                self._watched_workers.add(worker)
+                connect_signal(worker.finished, self, self._update_tab_guard)
+
+    def _release_browser_lease(self) -> None:
+        release = getattr(self.main, "release_browser_lease", None)
+        if callable(release):
+            release(self)
 
     def iter_workers(self):
         for panel in self.panels:
@@ -78,8 +102,11 @@ class BrandToolsScreen(ResponsiveWidget):
                 if isinstance(value, QThread) and value.isRunning():
                     yield value
 
-    def _update_tab_guard(self):
-        self.tabs.tabBar().setEnabled(not any(self.iter_workers()))
+    def _update_tab_guard(self, *_args):
+        busy = any(self.iter_workers())
+        self.tabs.tabBar().setEnabled(not busy)
+        if not busy:
+            self._release_browser_lease()
 
     def select_mode(self, index):
         if any(self.iter_workers()):
@@ -90,7 +117,7 @@ class BrandToolsScreen(ResponsiveWidget):
     def request_navigation_away(self):
         if any(self.iter_workers()):
             InfoBar.warning(title=self.main.i18n.tr("common.warning"),
-                content=self.main.i18n.tr("kross.browser.busy"), parent=self)
+                content=self.main.i18n.tr("browser.busy"), parent=self)
             return False
         return True
 
@@ -136,15 +163,15 @@ from GUI_Qt.screens.CastelliImageDownloaderScreen import CastelliImageDownloader
 
 
 class _BassoPanel(_GuardedBrandPanel, BassoImageScreen):
-    pass
+    USES_MAIN_DRIVER = False
 
 
 class _PinarelloPanel(_GuardedBrandPanel, PinarelloImageScreen):
-    pass
+    USES_MAIN_DRIVER = False
 
 
 class _CastelliImagePanel(_GuardedBrandPanel, CastelliImageDownloaderScreen):
-    pass
+    USES_MAIN_DRIVER = False
 
 
 class BrandImageDownloaderScreen(BrandToolsScreen):

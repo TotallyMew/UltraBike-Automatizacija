@@ -10,10 +10,16 @@ from uuid import uuid4
 
 from Managers.PimboChoices import choices_match
 from Managers.PimboProductEditor import PimAutomationError, PimPreparationStatus
-from tools.orbea_automation.checkpoint import atomic_write_json, utc_now
-from tools.orbea_automation.model_copy import (OrbeaModelCopyService, OrbeaCopyGroup, OrbeaCopyRow,
-    OrbeaModelTemplate, OrbeaCopyRunResult, OrbeaModelCopyResult)
-from tools.supplier_upload import PIMBO_PRODUCTS_URL
+from tools.pimbo_automation.checkpoint import atomic_write_json, utc_now
+from tools.pimbo_automation.constants import PIMBO_PRODUCTS_URL
+from tools.pimbo_automation.model_copy import (
+    BaseModelCopyService,
+    CopyGroup,
+    CopyRow,
+    CopyRunResult,
+    ModelCopyResult,
+    ModelTemplate,
+)
 from .workbook import load_workbook, parse_name
 
 LOCALES = ("lt", "en", "lv", "ee")
@@ -85,7 +91,7 @@ class FactorCopyOptions:
 
 
 @dataclass
-class FactorModelTemplate(OrbeaModelTemplate):
+class FactorModelTemplate(ModelTemplate):
     options: dict = field(default_factory=dict)
     localized: dict = field(default_factory=dict)
     copy_version: int = 0
@@ -165,13 +171,13 @@ def set_manual_group_options(path, group_ids, options):
 
 def load_copy_workbook(path):
     if Path(path).suffix.casefold() == ".json":
-        return [OrbeaCopyGroup(item["id"], [OrbeaCopyRow(item["source"], "", True),
-            *(OrbeaCopyRow(sku, "") for sku in item["targets"])], source_sku=item["source"])
+        return [CopyGroup(item["id"], [CopyRow(item["source"], "", True),
+            *(CopyRow(sku, "") for sku in item["targets"])], source_sku=item["source"])
             for item in manual_group_definitions(path)]
     groups = {}
     for row in load_workbook(path):
-        group = groups.setdefault(row.group_key, OrbeaCopyGroup(row.group_key, []))
-        group.rows.append(OrbeaCopyRow(row.sku, row.name, row.source))
+        group = groups.setdefault(row.group_key, CopyGroup(row.group_key, []))
+        group.rows.append(CopyRow(row.sku, row.name, row.source))
     for group in groups.values():
         sources = [row for row in group.rows if row.source]
         if len(sources) > 1:
@@ -206,7 +212,7 @@ def export_copy_results(state, destination):
     return atomic_save_workbook(book, destination)
 
 
-class FactorModelCopyService(OrbeaModelCopyService):
+class FactorModelCopyService(BaseModelCopyService):
     load_workbook = staticmethod(load_copy_workbook)
     template_type = FactorModelTemplate
 
@@ -270,7 +276,7 @@ class FactorModelCopyService(OrbeaModelCopyService):
                 old = previous.get(group.ttcc, {})
                 if old.get("source_selected_in_app") and any(row.sku == old.get("source_sku") for row in group.rows):
                     cls._apply_source_choice(group, old["source_sku"])
-            return OrbeaCopyRunResult(groups, [], path)
+            return CopyRunResult(groups, [], path)
         state = super().load_checkpoint(workbook, allow_scope_change=allow_scope_change)
         definitions = {item["id"]: item for item in manual_group_definitions(workbook)} if Path(workbook).suffix.casefold() == ".json" else {}
         invalid = set()
@@ -288,7 +294,7 @@ class FactorModelCopyService(OrbeaModelCopyService):
     def capture_templates(self, workbook, *, selected_ttcc=None, progress=None, log=None, cancellation=None, item_finished=None):
         self._configure(workbook)
         path = self.checkpoint_path(workbook)
-        state = self.load_checkpoint(workbook, allow_scope_change=True) if path.is_file() else OrbeaCopyRunResult(self.load_workbook(workbook), [], path)
+        state = self.load_checkpoint(workbook, allow_scope_change=True) if path.is_file() else CopyRunResult(self.load_workbook(workbook), [], path)
         selected = set(selected_ttcc) if selected_ttcc is not None else {group.ttcc for group in state.groups}
         self.prepare_upload_batch((None, None), progress=log)
         for group in state.groups:
@@ -441,7 +447,7 @@ class FactorModelCopyService(OrbeaModelCopyService):
             for row in pending:
                 if self._stop(cancellation):
                     break
-                result = OrbeaModelCopyResult(group.ttcc, group.source_sku, row.sku, "failed",
+                result = ModelCopyResult(group.ttcc, group.source_sku, row.sku, "failed",
                     template_fingerprint=template.fingerprint, source_product_id=template.product_id, source_version=template.version)
                 timer = _CopyTimer()
                 stage, match = "resolve", None

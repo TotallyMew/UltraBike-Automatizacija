@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
 from dataclasses import dataclass, replace
@@ -10,7 +11,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Iterable
 
-from PySide6.QtCore import QObject, Signal
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> str:
@@ -79,18 +80,60 @@ class OperationRecord:
         return max(0, min(100, round(self.current * 100 / self.total)))
 
 
-class OperationTracker(QObject):
-    """Serialize operation writes and relay changes to the GUI via Qt signals."""
+class OperationTracker:
+    """Serialize operation writes and notify listeners (and lazy Qt signals)."""
 
-    operationChanged = Signal(str)
-    runningCountChanged = Signal(int)
-
-    def __init__(self, database, parent: QObject | None = None):
-        super().__init__(parent)
+    def __init__(self, database, parent: Any | None = None):
         self.database = database
+        self._parent = parent
         self._lock = getattr(database, "write_lock", threading.RLock())
+        self._listeners_lock = threading.RLock()
+        self._listeners: list[Callable[[str, int], None]] = []
         self._cancel_callbacks: dict[str, Callable[[], None]] = {}
+        self._qt_bridge: Any | None = None
         self.mark_abandoned_interrupted()
+
+    def add_listener(self, callback: Callable[[str, int], None]) -> None:
+        """Register a thread-safe ``(operation_id, running_count)`` callback."""
+        with self._listeners_lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[str, int], None]) -> None:
+        """Unregister a previously registered change callback."""
+        with self._listeners_lock:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
+
+    def _ensure_qt_bridge(self) -> Any:
+        with self._listeners_lock:
+            if self._qt_bridge is None:
+                from GUI_Qt.services.operation_bridge import OperationTrackerBridge
+
+                self._qt_bridge = OperationTrackerBridge(self, parent=self._parent)
+            return self._qt_bridge
+
+    @property
+    def operationChanged(self) -> Any:
+        """Backwards-compatible lazy Qt signal emitted on operation updates."""
+        return self._ensure_qt_bridge().operationChanged
+
+    @property
+    def runningCountChanged(self) -> Any:
+        """Backwards-compatible lazy Qt signal emitted when running count updates."""
+        return self._ensure_qt_bridge().runningCountChanged
+
+    def track_qthread(
+        self,
+        worker: Any,
+        kind: OperationKind | str,
+        source_route: str,
+        **metadata: Any,
+    ) -> OperationRecord:
+        """Track a retained QThread using the Qt bridge helper."""
+        from GUI_Qt.services.operation_bridge import track_qthread
+
+        return track_qthread(self, worker, kind, source_route, **metadata)
 
     @staticmethod
     def _status(value: OperationStatus | str) -> OperationStatus:
@@ -288,175 +331,6 @@ class OperationTracker(QObject):
             ).fetchone()
         return int(row[0] if row else 0)
 
-    def track_qthread(self, worker, kind: OperationKind | str, source_route: str, **metadata) -> OperationRecord:
-        """Track a retained QThread using its common lifecycle/progress signals."""
-        if not metadata.get("batch_id"):
-            uploader = getattr(worker, "uploader", None)
-            metadata["batch_id"] = str(
-                getattr(worker, "batch_id", "")
-                or getattr(worker, "_batch_id", "")
-                or getattr(uploader, "batch_id", "")
-                or ""
-            )
-        def cancel_worker() -> None:
-            for method_name in ("request_stop", "stop", "cancel"):
-                method = getattr(worker, method_name, None)
-                if callable(method):
-                    method()
-                    return
-            worker.requestInterruption()
-
-        record = self.create(kind, source_route, cancel=cancel_worker, **metadata)
-        operation_id = record.id
-        started_signal = getattr(worker, "started", None)
-        if hasattr(started_signal, "connect"):
-            started_signal.connect(lambda: self.start(operation_id))
-
-        def on_progress(*args) -> None:
-            numbers = [value for value in args if isinstance(value, int) and not isinstance(value, bool)]
-            text = next((value for value in args if isinstance(value, str)), None)
-            latest = self.get(operation_id) or record
-            payload = args[0] if len(args) == 1 else None
-            if payload is not None and not numbers and not isinstance(payload, (str, bytes)):
-                getter = payload.get if isinstance(payload, dict) else lambda key, default=None: getattr(payload, key, default)
-                current_value = getter("current", getter("done", latest.current))
-                total_value = getter("total", latest.total)
-                if isinstance(current_value, int):
-                    numbers.append(current_value)
-                if isinstance(total_value, int):
-                    numbers.append(total_value)
-                text = getter("message", getter("detail", text))
-                stage = getter("stage", getter("phase", None))
-            else:
-                stage = None
-            current = numbers[0] if numbers else latest.current
-            total = numbers[1] if len(numbers) > 1 else latest.total
-            self.progress(operation_id, current, total, stage=stage, message=text)
-
-        for signal_name in ("progress", "progress_update", "progress_changed", "progressChanged"):
-            signal = getattr(worker, signal_name, None)
-            if hasattr(signal, "connect"):
-                try:
-                    signal.connect(on_progress)
-                except (TypeError, RuntimeError):
-                    pass
-
-        def on_error(*args) -> None:
-            error = next((str(value) for value in args if value), "Operation failed")
-            self.finish(operation_id, OperationStatus.FAILED, error_summary=error)
-
-        for signal_name in ("error", "failed"):
-            signal = getattr(worker, signal_name, None)
-            if hasattr(signal, "connect"):
-                try:
-                    signal.connect(on_error)
-                except (TypeError, RuntimeError):
-                    pass
-
-        def on_result(*args) -> None:
-            latest = self.get(operation_id)
-            if latest is None or latest.status in TERMINAL_STATUSES:
-                return
-            payload = args[0] if len(args) == 1 else None
-            payload_status = ""
-            payload_error = ""
-            payload_output = ""
-            if payload is not None and not isinstance(payload, (str, bytes, bool, int)):
-                getter = payload.get if isinstance(payload, dict) else lambda key, default=None: getattr(payload, key, default)
-                raw_status = getter("status", "")
-                payload_status = str(getattr(raw_status, "value", raw_status) or "").lower()
-                payload_error = str(getter("error", getter("error_summary", "")) or "")
-                payload_output = str(
-                    getter("output_path", getter("run_dir", getter("workbook_path", ""))) or ""
-                )
-            if args and isinstance(args[0], bool) and not args[0]:
-                terminal = OperationStatus.FAILED
-            elif any(word in payload_status for word in ("fail", "error")):
-                terminal = OperationStatus.FAILED
-            elif any(word in payload_status for word in ("cancel", "discard", "stop")):
-                terminal = OperationStatus.CANCELLED
-            elif "partial" in payload_status or "incomplete" in payload_status:
-                terminal = OperationStatus.PARTIAL
-            elif latest.kind == OperationKind.BATCH_VARIANTS and len(args) >= 2:
-                succeeded, total = int(args[0]), int(args[1])
-                terminal = (
-                    OperationStatus.SUCCEEDED
-                    if total == 0 or succeeded >= total
-                    else OperationStatus.PARTIAL
-                    if succeeded > 0
-                    else OperationStatus.FAILED
-                )
-            elif latest.kind == OperationKind.SPEC_SCANNER and len(args) >= 3:
-                handled, errors = int(args[0]) + int(args[1]), int(args[2])
-                terminal = (
-                    OperationStatus.SUCCEEDED
-                    if errors == 0
-                    else OperationStatus.PARTIAL
-                    if handled > 0
-                    else OperationStatus.FAILED
-                )
-            elif len(args) >= 2 and all(
-                isinstance(value, int) and not isinstance(value, bool) for value in args[:2]
-            ):
-                succeeded, errors = int(args[0]), int(args[1])
-                terminal = (
-                    OperationStatus.SUCCEEDED
-                    if errors == 0
-                    else OperationStatus.PARTIAL
-                    if succeeded > 0
-                    else OperationStatus.FAILED
-                )
-            else:
-                terminal = OperationStatus.SUCCEEDED
-            text = next((value for value in args if isinstance(value, str)), None)
-            self.finish(
-                operation_id,
-                terminal,
-                message=text if terminal != OperationStatus.FAILED else None,
-                error_summary=(payload_error or text) if terminal == OperationStatus.FAILED else None,
-                output_path=payload_output or None,
-            )
-
-        for signal_name in ("completed", "done", "succeeded"):
-            signal = getattr(worker, signal_name, None)
-            if hasattr(signal, "connect"):
-                try:
-                    signal.connect(on_result)
-                except (TypeError, RuntimeError):
-                    pass
-
-        cancelled_signal = getattr(worker, "cancelled", None)
-        if hasattr(cancelled_signal, "connect"):
-            try:
-                cancelled_signal.connect(
-                    lambda *args: self.finish(operation_id, OperationStatus.CANCELLED)
-                )
-            except (TypeError, RuntimeError):
-                pass
-
-        def on_finished(*args) -> None:
-            latest = self.get(operation_id)
-            if latest is None or latest.status in TERMINAL_STATUSES:
-                return
-            if latest.status == OperationStatus.STOPPING:
-                terminal = OperationStatus.CANCELLED
-            elif args and isinstance(args[0], bool) and not args[0]:
-                terminal = OperationStatus.FAILED
-            else:
-                terminal = OperationStatus.SUCCEEDED
-            text = next((value for value in args if isinstance(value, str)), None)
-            self.finish(operation_id, terminal,
-                        message=text if terminal == OperationStatus.SUCCEEDED else None,
-                        error_summary=text if terminal == OperationStatus.FAILED else None)
-
-        finished_signal = getattr(worker, "finished", None)
-        if hasattr(finished_signal, "connect"):
-            try:
-                finished_signal.connect(on_finished)
-            except (TypeError, RuntimeError):
-                pass
-        return record
-
     def diagnostics(self, operation_id: str) -> str:
         record = self.get(operation_id)
         if record is None:
@@ -475,5 +349,11 @@ class OperationTracker(QObject):
         return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
 
     def _emit_changed(self, operation_id: str) -> None:
-        self.operationChanged.emit(operation_id)
-        self.runningCountChanged.emit(self.running_count())
+        running = self.running_count()
+        with self._listeners_lock:
+            listeners = tuple(self._listeners)
+        for listener in listeners:
+            try:
+                listener(operation_id, running)
+            except Exception as error:
+                logger.warning("OperationTracker listener failed: %s", error)

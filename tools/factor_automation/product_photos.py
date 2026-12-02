@@ -11,8 +11,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from Managers.PimboProductEditor import PimboProductEditor, PimPreparationStatus
-from tools.orbea_automation.checkpoint import atomic_write_json, utc_now
-from tools.supplier_upload import PIMBO_PRODUCTS_URL
+from tools.pimbo_automation.checkpoint import atomic_write_json, utc_now
+from tools.pimbo_automation.constants import PIMBO_PRODUCTS_URL
 from .catalogue import FactorCatalogue, build_data, select_variants
 from .model_copy import parse_codes
 from .service import FactorCollectionService, FactorUploadService, FactorWorkflowOptions

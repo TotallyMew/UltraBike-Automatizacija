@@ -10,8 +10,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from Managers.PimboProductEditor import PimAutomationError, PimPreparationStatus, PimboProductEditor
-from tools.orbea_automation.checkpoint import atomic_write_json, utc_now
-from tools.supplier_upload import PIMBO_PRODUCTS_URL, SupplierUploadWorkflow
+from tools.pimbo_automation.checkpoint import atomic_write_json, utc_now
+from tools.pimbo_automation.constants import PIMBO_PRODUCTS_URL
+from tools.pimbo_automation.workflow import SupplierUploadWorkflow
 from .model_copy import _CopyTimer, parse_codes
 from .service import FactorPimboClient
 

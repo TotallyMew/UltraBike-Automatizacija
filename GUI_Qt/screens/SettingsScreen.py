@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QSizePolicy, QLineEdit, QInputDialog, QApplication
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QProcess
+from PySide6.QtCore import Qt, QPoint, QThread, Signal, QTimer, QProcess
+from PySide6.QtGui import QShortcut
 from qfluentwidgets import (
     CardWidget, TitleLabel, StrongBodyLabel, BodyLabel, CaptionLabel,
     ComboBox, SwitchButton, FluentIcon, InfoBar, InfoBarPosition,
@@ -16,6 +17,7 @@ from qfluentwidgets import (
     PrimaryPushButton, TransparentToolButton, qconfig, IconWidget
 )
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
+from GUI_Qt.widgets.workspace import WorkspaceColumns, bind_text, connect_signal
 from GUI_Qt.styles.theme_config import (
     COLORS, FONTS, RADII, SIZES, get_surface_color, get_text_color, rgba_from_hex,
     set_mode_aware_theme,
@@ -27,6 +29,16 @@ from GUI_Qt.styles.screen_theme import (
 from GUI_Qt.i18n import Language, normalize_language, translate
 from GUI_Qt.components.accessibility import KeyboardNavigationMixin
 from GUI_Qt.components.dialogs import UnsavedChangesDialog
+from GUI_Qt.settings.sections import (
+    build_appearance_card,
+    build_browser_card,
+    build_data_card,
+    build_features_card,
+    build_footer_bar,
+    build_info_card,
+    build_paths_card,
+    build_updates_card,
+)
 from Utilities.Version import get_app_version
 from Utilities.AppPaths import get_default_backups_dir
 from Utilities.BackupManager import BackupManager
@@ -61,10 +73,6 @@ class SettingsScreen(ResponsiveWidget, KeyboardNavigationMixin):
         self._theme_preview_timer.setInterval(self.THEME_PREVIEW_DEBOUNCE_MS)
         self._theme_preview_timer.timeout.connect(self._commit_queued_theme_preview)
 
-        # Store references for theme updates
-        self.scroll = None
-        self.content_widget = None
-
         self._init_ui()
         self._load_settings()
         self._loading = False  # Re-enable notifications after load
@@ -74,13 +82,22 @@ class SettingsScreen(ResponsiveWidget, KeyboardNavigationMixin):
             save_callback=self._save_all_settings,
             cancel_callback=self._cancel_changes
         )
+        for shortcut in self.findChildren(QShortcut):
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
 
         # Connect to theme change signal
-        qconfig.themeChangedFinished.connect(self._on_theme_changed)
+        connect_signal(qconfig.themeChangedFinished, self, self._on_theme_changed)
 
         # Connect to language change signal
-        if hasattr(self.main, "i18n"):
-            self.main.i18n.languageChanged.connect(lambda _c: self._sync_preview_from_saved_and_retranslate())
+        if hasattr(self.main, "i18n") and hasattr(self.main.i18n, "languageChanged"):
+            connect_signal(
+                self.main.i18n.languageChanged,
+                self,
+                lambda *_args: (
+                    self._sync_preview_from_saved_and_retranslate(),
+                    self._update_save_status(),
+                ),
+            )
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -293,447 +310,113 @@ class SettingsScreen(ResponsiveWidget, KeyboardNavigationMixin):
         header.addStretch()
         layout.addLayout(header)
 
-        # Settings should NOT show text background bars.
-        enforce_transparent_labels(self)
+        appearance_card = build_appearance_card(self)
+        browser_card = build_browser_card(self)
+        paths_card = build_paths_card(self)
+        features_card = build_features_card(self)
+        updates_card = build_updates_card(self)
+        data_card = build_data_card(self)
+        info_card = build_info_card(self)
 
-        # === LANGUAGE CARD ===
-        language_card = CardWidget()
-        language_card.setBorderRadius(RADII['md'])
-        language_layout = QVBoxLayout(language_card)
-        language_layout.setContentsMargins(*CARD_MARGINS)
-        language_layout.setSpacing(CARD_SPACING)
-
-        # Language header
-        lang_header = QHBoxLayout()
-        lang_icon = IconWidget(FluentIcon.GLOBE)
-        lang_icon.setFixedSize(SIZES['icon_md'], SIZES['icon_md'])
-        lang_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.language.title"))
-        self._ui["lang_title"] = lang_title
-        lang_title.setStyleSheet(f"font-size: {FONTS['size_subtitle_2']};")
-        lang_header.addWidget(lang_icon)
-        lang_header.addSpacing(ICON_TEXT_GAP)
-        lang_header.addWidget(lang_title)
-        lang_header.addStretch()
-        language_layout.addLayout(lang_header)
-
-        # Language description
-        lang_desc = CaptionLabel(translate(self._preview_lang_code, "settings.language.desc"))
-        self._ui["lang_desc"] = lang_desc
-        language_layout.addWidget(lang_desc)
-
-        # Language selector
-        lang_selector_layout = QHBoxLayout()
-        lang_label = BodyLabel(translate(self._preview_lang_code, "settings.language.label"))
-        self._ui["lang_label"] = lang_label
-        lang_label.setMinimumWidth(SIZES['label_min_width'])
-
-        self.language_combo = ComboBox()
-        # NOTE: QFluentWidgets ComboBox placeholder behavior can mask index 0.
-        # Insert a dummy first item so real languages are not at index 0.
-        # We keep it as a visible (localized) placeholder option.
-        self.language_combo.addItem(
-            translate(self._preview_lang_code, "settings.language.placeholder"),
-            userData=None,
-        )
-        self.language_combo.addItem(
-            translate(self._preview_lang_code, "settings.language.english"),
-            userData="en",
-        )
-        self.language_combo.addItem(
-            translate(self._preview_lang_code, "settings.language.lithuanian"),
-            userData="lt",
-        )
-        self.language_combo.setPlaceholderText("")
-        self.language_combo.setMinimumWidth(SIZES['field_min_width_md'])
-        self.language_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.language_combo.currentTextChanged.connect(self._on_language_change)
-        # Accessibility
-        self.language_combo.setAccessibleName(translate(self._preview_lang_code, "settings.language.label"))
-        self.language_combo.setAccessibleDescription(translate(self._preview_lang_code, "settings.language.desc"))
-
-        lang_selector_layout.addWidget(lang_label)
-        lang_selector_layout.addWidget(self.language_combo)
-        lang_selector_layout.addStretch()
-        language_layout.addLayout(lang_selector_layout)
-
-        layout.addWidget(language_card)
-
-        # === BROWSER CARD ===
-        browser_card = CardWidget()
-        browser_card.setBorderRadius(RADII['md'])
-        browser_layout = QVBoxLayout(browser_card)
-        browser_layout.setContentsMargins(*CARD_MARGINS)
-        browser_layout.setSpacing(CARD_SPACING)
-
-        # Browser header
-        browser_header = QHBoxLayout()
-        browser_icon = IconWidget(FluentIcon.GLOBE)
-        browser_icon.setFixedSize(SIZES['icon_md'], SIZES['icon_md'])
-        browser_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.browser.title"))
-        self._ui["browser_title"] = browser_title
-        browser_title.setStyleSheet(f"font-size: {FONTS['size_subtitle_2']};")
-        browser_header.addWidget(browser_icon)
-        browser_header.addSpacing(ICON_TEXT_GAP)
-        browser_header.addWidget(browser_title)
-        browser_header.addStretch()
-        browser_layout.addLayout(browser_header)
-
-        # Browser description
-        browser_desc = CaptionLabel(translate(self._preview_lang_code, "settings.browser.desc"))
-        self._ui["browser_desc"] = browser_desc
-        browser_layout.addWidget(browser_desc)
-
-        # Browser selector
-        browser_selector_layout = QHBoxLayout()
-        browser_label = BodyLabel(translate(self._preview_lang_code, "settings.browser.label"))
-        self._ui["browser_label"] = browser_label
-        browser_label.setMinimumWidth(SIZES['label_min_width'])
-
-        self.browser_combo = ComboBox()
-        self.browser_combo.addItems(["Chrome", "Firefox", "Edge"])
-        self.browser_combo.setMinimumWidth(SIZES['field_min_width_md'])
-        self.browser_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
-        browser_selector_layout.addWidget(browser_label)
-        browser_selector_layout.addWidget(self.browser_combo)
-        browser_selector_layout.addStretch()
-        browser_layout.addLayout(browser_selector_layout)
-
-        layout.addWidget(browser_card)
-
-        # === FEATURES CARD ===
-        features_card = CardWidget()
-        features_card.setBorderRadius(RADII['md'])
-        features_layout = QVBoxLayout(features_card)
-        features_layout.setContentsMargins(*CARD_MARGINS)
-        features_layout.setSpacing(CARD_SPACING)
-
-        # Features header
-        features_header = QHBoxLayout()
-        features_icon = IconWidget(FluentIcon.SETTING)
-        features_icon.setFixedSize(SIZES['icon_md'], SIZES['icon_md'])
-        features_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.features.title"))
-        self._ui["features_title"] = features_title
-        features_title.setStyleSheet(f"font-size: {FONTS['size_subtitle_2']};")
-        features_header.addWidget(features_icon)
-        features_header.addSpacing(ICON_TEXT_GAP)
-        features_header.addWidget(features_title)
-        features_header.addStretch()
-        features_layout.addLayout(features_header)
-
-        # Product-page MagicAI templates are configurable here.  The desktop
-        # app never opens or changes PIMBO's template administration page.
-        magic_title_layout = QHBoxLayout()
-        magic_title_info = QVBoxLayout()
-        magic_title_label = BodyLabel(translate(self._preview_lang_code, "settings.features.magic_title.title"))
-        self._ui["magic_title_label"] = magic_title_label
-        magic_title_label.setStyleSheet("font-weight: 500;")
-        magic_title_caption = CaptionLabel(translate(self._preview_lang_code, "settings.features.magic_title.desc"))
-        self._ui["magic_title_caption"] = magic_title_caption
-        magic_title_info.addWidget(magic_title_label)
-        magic_title_info.addWidget(magic_title_caption)
-        self.magic_title_template_field = LineEdit()
-        self.magic_title_template_field.setMinimumWidth(SIZES['field_min_width_md'])
-        magic_title_layout.addLayout(magic_title_info)
-        magic_title_layout.addStretch()
-        magic_title_layout.addWidget(self.magic_title_template_field)
-        features_layout.addLayout(magic_title_layout)
-
-        magic_description_layout = QHBoxLayout()
-        magic_description_info = QVBoxLayout()
-        magic_description_label = BodyLabel(translate(self._preview_lang_code, "settings.features.magic_description.title"))
-        self._ui["magic_description_label"] = magic_description_label
-        magic_description_label.setStyleSheet("font-weight: 500;")
-        magic_description_caption = CaptionLabel(translate(self._preview_lang_code, "settings.features.magic_description.desc"))
-        self._ui["magic_description_caption"] = magic_description_caption
-        magic_description_info.addWidget(magic_description_label)
-        magic_description_info.addWidget(magic_description_caption)
-        self.magic_description_template_field = LineEdit()
-        self.magic_description_template_field.setMinimumWidth(SIZES['field_min_width_md'])
-        magic_description_layout.addLayout(magic_description_info)
-        magic_description_layout.addStretch()
-        magic_description_layout.addWidget(self.magic_description_template_field)
-        features_layout.addLayout(magic_description_layout)
-
-        layout.addWidget(features_card)
-
-        # === THEME CARD ===
-        theme_card = CardWidget()
-        theme_card.setBorderRadius(RADII['md'])
-        theme_layout = QVBoxLayout(theme_card)
-        theme_layout.setContentsMargins(*CARD_MARGINS)
-        theme_layout.setSpacing(CARD_SPACING)
-
-        # Theme header
-        theme_header = QHBoxLayout()
-        theme_icon = IconWidget(FluentIcon.BRUSH)
-        theme_icon.setFixedSize(SIZES['icon_md'], SIZES['icon_md'])
-        theme_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.appearance.title"))
-        self._ui["theme_title"] = theme_title
-        theme_title.setStyleSheet(f"font-size: {FONTS['size_subtitle_2']};")
-        theme_header.addWidget(theme_icon)
-        theme_header.addSpacing(ICON_TEXT_GAP)
-        theme_header.addWidget(theme_title)
-        theme_header.addStretch()
-        theme_layout.addLayout(theme_header)
-
-        # Theme description
-        theme_desc = CaptionLabel(translate(self._preview_lang_code, "settings.appearance.desc"))
-        self._ui["theme_desc"] = theme_desc
-        theme_layout.addWidget(theme_desc)
-
-        # Theme toggle
-        theme_toggle_layout = QHBoxLayout()
-
-        theme_info_layout = QVBoxLayout()
-        theme_label = BodyLabel(translate(self._preview_lang_code, "settings.appearance.dark.title"))
-        self._ui["theme_label"] = theme_label
-        theme_label.setStyleSheet("font-weight: 500;")
-        theme_sublabel = CaptionLabel(translate(self._preview_lang_code, "settings.appearance.dark.desc"))
-        self._ui["theme_sublabel"] = theme_sublabel
-        theme_info_layout.addWidget(theme_label)
-        theme_info_layout.addWidget(theme_sublabel)
-
-        self.theme_switch = SwitchButton()
-        self.theme_switch.setChecked(isDarkTheme())
-        self.theme_switch.checkedChanged.connect(self._on_theme_change)
-        # Accessibility
-        self.theme_switch.setAccessibleName(translate(self._preview_lang_code, "settings.appearance.dark.title"))
-        self.theme_switch.setAccessibleDescription(translate(self._preview_lang_code, "settings.appearance.dark.desc"))
-
-        theme_toggle_layout.addLayout(theme_info_layout)
-        theme_toggle_layout.addStretch()
-        theme_toggle_layout.addWidget(self.theme_switch)
-        theme_layout.addLayout(theme_toggle_layout)
-
-        layout.addWidget(theme_card)
-
-        # === PATHS CARD ===
-        paths_card = CardWidget()
-        paths_card.setBorderRadius(RADII['md'])
-        paths_layout = QVBoxLayout(paths_card)
-        paths_layout.setContentsMargins(*CARD_MARGINS)
-        paths_layout.setSpacing(CARD_SPACING)
-
-        # Paths header
-        paths_header = QHBoxLayout()
-        paths_icon = IconWidget(FluentIcon.FOLDER)
-        paths_icon.setFixedSize(SIZES['icon_md'], SIZES['icon_md'])
-        paths_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.paths.title"))
-        self._ui["paths_title"] = paths_title
-        paths_title.setStyleSheet(f"font-size: {FONTS['size_subtitle_2']};")
-        paths_header.addWidget(paths_icon)
-        paths_header.addSpacing(ICON_TEXT_GAP)
-        paths_header.addWidget(paths_title)
-        paths_header.addStretch()
-        paths_layout.addLayout(paths_header)
-
-        # Paths description
-        paths_desc = CaptionLabel(translate(self._preview_lang_code, "settings.paths.desc"))
-        self._ui["paths_desc"] = paths_desc
-        paths_layout.addWidget(paths_desc)
-
-        # KROSS path
-        kross_path_layout = QVBoxLayout()
-        kross_label = BodyLabel(translate(self._preview_lang_code, "settings.paths.kross.title"))
-        self._ui["kross_label"] = kross_label
-        kross_label.setStyleSheet("font-weight: 500;")
-
-        kross_input_layout = QHBoxLayout()
-        self.kross_path_field = LineEdit()
-        self.kross_path_field.setReadOnly(True)
-        self.kross_path_field.setPlaceholderText(translate(self._preview_lang_code, "settings.paths.placeholder"))
-
-        kross_browse_btn = PushButton(translate(self._preview_lang_code, "settings.paths.browse"))
-        self._ui["kross_browse_btn"] = kross_browse_btn
-        kross_browse_btn.setIcon(FluentIcon.FOLDER)
-        kross_browse_btn.setFixedWidth(SIZES['browse_button_width'])
-        kross_browse_btn.clicked.connect(lambda: self._browse_folder('kross_download_path', self.kross_path_field))
-
-        kross_input_layout.addWidget(self.kross_path_field)
-        kross_input_layout.addWidget(kross_browse_btn)
-
-        kross_path_layout.addWidget(kross_label)
-        kross_path_layout.addLayout(kross_input_layout)
-        paths_layout.addLayout(kross_path_layout)
-
-        # Repository path
-        repo_path_layout = QVBoxLayout()
-        repo_label = BodyLabel(translate(self._preview_lang_code, "settings.paths.repo.title"))
-        self._ui["repo_label"] = repo_label
-        repo_label.setStyleSheet("font-weight: 500;")
-
-        repo_input_layout = QHBoxLayout()
-        self.repo_path_field = LineEdit()
-        self.repo_path_field.setReadOnly(True)
-        self.repo_path_field.setPlaceholderText(translate(self._preview_lang_code, "settings.paths.placeholder"))
-
-        repo_browse_btn = PushButton(translate(self._preview_lang_code, "settings.paths.browse"))
-        self._ui["repo_browse_btn"] = repo_browse_btn
-        repo_browse_btn.setIcon(FluentIcon.FOLDER)
-        repo_browse_btn.setFixedWidth(SIZES['browse_button_width'])
-        repo_browse_btn.clicked.connect(lambda: self._browse_folder('repository_path', self.repo_path_field))
-
-        repo_input_layout.addWidget(self.repo_path_field)
-        repo_input_layout.addWidget(repo_browse_btn)
-
-        repo_path_layout.addWidget(repo_label)
-        repo_path_layout.addLayout(repo_input_layout)
-        paths_layout.addLayout(repo_path_layout)
-
-        layout.addWidget(paths_card)
-
-        # === UPDATES CARD ===
-        updates_card = CardWidget()
-        updates_card.setBorderRadius(RADII['md'])
-        updates_layout = QVBoxLayout(updates_card)
-        updates_layout.setContentsMargins(*CARD_MARGINS)
-        updates_layout.setSpacing(CARD_SPACING)
-
-        updates_header = QHBoxLayout()
-        updates_icon = IconWidget(FluentIcon.SYNC)
-        updates_icon.setFixedSize(SIZES['icon_md'], SIZES['icon_md'])
-        updates_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.updates.title"))
-        self._ui["updates_title"] = updates_title
-        updates_header.addWidget(updates_icon)
-        updates_header.addSpacing(ICON_TEXT_GAP)
-        updates_header.addWidget(updates_title)
-        updates_header.addStretch()
-        updates_layout.addLayout(updates_header)
-
-        updates_desc = CaptionLabel(translate(self._preview_lang_code, "settings.updates.desc"))
-        self._ui["updates_desc"] = updates_desc
-        updates_desc.setWordWrap(True)
-        updates_layout.addWidget(updates_desc)
-
-        update_toggle_row = QHBoxLayout()
-        update_toggle_text = QVBoxLayout()
-        update_auto_label = BodyLabel(translate(self._preview_lang_code, "settings.updates.auto"))
-        self._ui["update_auto_label"] = update_auto_label
-        update_version_label = CaptionLabel(
-            translate(self._preview_lang_code, "settings.updates.version", version=get_app_version("0.0.0"))
-        )
-        self._ui["update_version_label"] = update_version_label
-        update_toggle_text.addWidget(update_auto_label)
-        update_toggle_text.addWidget(update_version_label)
-        self.update_check_switch = SwitchButton()
-        update_toggle_row.addLayout(update_toggle_text)
-        update_toggle_row.addStretch()
-        update_toggle_row.addWidget(self.update_check_switch)
-        updates_layout.addLayout(update_toggle_row)
-
-        update_action_row = QHBoxLayout()
-        update_action_row.addStretch()
-        self.check_updates_btn = PushButton(translate(self._preview_lang_code, "settings.updates.check"))
-        self._ui["check_updates_btn"] = self.check_updates_btn
-        self.check_updates_btn.setIcon(FluentIcon.SYNC)
-        self.check_updates_btn.clicked.connect(lambda: self.main.check_for_updates(interactive=True))
-        update_action_row.addWidget(self.check_updates_btn)
-        updates_layout.addLayout(update_action_row)
-        layout.addWidget(updates_card)
-
-        # === DATA SAFETY CARD ===
-        data_card = CardWidget()
-        data_card.setBorderRadius(RADII['md'])
-        data_layout = QVBoxLayout(data_card)
-        data_layout.setContentsMargins(*CARD_MARGINS)
-        data_layout.setSpacing(CARD_SPACING)
-        data_header = QHBoxLayout()
-        data_icon = IconWidget(FluentIcon.SAVE_AS)
-        data_icon.setFixedSize(SIZES['icon_md'], SIZES['icon_md'])
-        data_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.data.title"))
-        self._ui["data_title"] = data_title
-        data_header.addWidget(data_icon)
-        data_header.addSpacing(ICON_TEXT_GAP)
-        data_header.addWidget(data_title)
-        data_header.addStretch()
-        data_layout.addLayout(data_header)
-        data_desc = CaptionLabel(translate(self._preview_lang_code, "settings.data.desc"))
-        self._ui["data_desc"] = data_desc
-        data_desc.setWordWrap(True)
-        data_layout.addWidget(data_desc)
-        data_actions = QHBoxLayout()
-        data_actions.addStretch()
-        self.restore_backup_btn = PushButton(translate(self._preview_lang_code, "settings.data.restore"))
-        self._ui["restore_backup_btn"] = self.restore_backup_btn
-        self.restore_backup_btn.setIcon(FluentIcon.HISTORY)
-        self.restore_backup_btn.clicked.connect(self._restore_backup)
-        data_actions.addWidget(self.restore_backup_btn)
-        self.create_backup_btn = PrimaryPushButton(translate(self._preview_lang_code, "settings.data.backup"))
-        self._ui["create_backup_btn"] = self.create_backup_btn
-        self.create_backup_btn.setIcon(FluentIcon.SAVE_AS)
-        self.create_backup_btn.clicked.connect(self._create_backup)
-        data_actions.addWidget(self.create_backup_btn)
-        data_layout.addLayout(data_actions)
-        layout.addWidget(data_card)
-
-        # === INFO CARD ===
-        info_card = CardWidget()
-        info_card.setBorderRadius(RADII['md'])
-        info_layout = QVBoxLayout(info_card)
-        info_layout.setContentsMargins(*CARD_MARGINS)
-        info_layout.setSpacing(CARD_SPACING)
-
-        info_title = StrongBodyLabel(translate(self._preview_lang_code, "settings.about.title"))
-        self._ui["info_title"] = info_title
-        info_title.setStyleSheet(f"font-size: {FONTS['size_subtitle_2']};")
-        info_layout.addWidget(info_title)
-
-        app_name = BodyLabel(translate(self._preview_lang_code, "settings.about.app"))
-        self._ui["app_name"] = app_name
-        app_name.setStyleSheet(
-            f"color: {get_text_color(isDarkTheme(), 'secondary')}; "
-            "background: transparent; background-color: transparent;"
-        )
-        info_layout.addWidget(app_name)
-
-        layout.addWidget(info_card)
+        for card in (
+            appearance_card,
+            browser_card,
+            paths_card,
+            features_card,
+            updates_card,
+            data_card,
+            info_card,
+        ):
+            layout.addWidget(card)
 
         # Push everything to top
         layout.addStretch()
 
-        # Set scroll widget and add to main layout
+        # Set scroll widget inside the section-navigated workspace
         self.scroll.setWidget(self.content_widget)
-        main_layout.addWidget(self.scroll)
+        body = WorkspaceColumns(sidebar_width=256, threshold=900)
+        # Here the small section list sits on the left; scroll remains the wide region.
+        body.columns.removeWidget(body.main)
+        body.columns.addWidget(body.main, 1)
+        body.side_layout.setContentsMargins(24, 24, 0, 24)
+        body.main_layout.addWidget(self.scroll)
+        main_layout.addWidget(body, 1)
+        self._settings_workspace = body
+
+        self._section_buttons = []
+        self._section_targets = []
+        self._suppress_scroll_spy = False
+        section_targets = (
+            ("layout.appearance", appearance_card),
+            ("settings.browser.title", browser_card),
+            ("settings.paths.title", paths_card),
+            ("settings.features.title", features_card),
+            ("settings.updates.title", updates_card),
+            ("settings.data.title", data_card),
+            ("settings.about.title", info_card),
+        )
+        for key, target in section_targets:
+            button = bind_text(PushButton(), self.main, key)
+            button.setCheckable(True)
+
+            def select(_checked=False, target=target, button=button):
+                self._suppress_scroll_spy = True
+                try:
+                    for item in self._section_buttons:
+                        item.setChecked(item is button)
+                    target_y = target.mapTo(self.content_widget, QPoint(0, 0)).y()
+                    self.scroll.verticalScrollBar().setValue(max(0, target_y - 16))
+                finally:
+                    self._suppress_scroll_spy = False
+
+            button.clicked.connect(select)
+            self._section_buttons.append(button)
+            self._section_targets.append((button, target))
+            body.side_layout.addWidget(button)
+        body.side_layout.addStretch()
+        self._section_buttons[0].setChecked(True)
+        self.scroll.verticalScrollBar().valueChanged.connect(
+            self._update_active_section_from_scroll
+        )
 
         # === SAVE/CANCEL BUTTONS (Fixed at bottom) ===
-        button_container = QWidget()
-        button_layout = QHBoxLayout(button_container)
-        button_layout.setContentsMargins(*FOOTER_MARGINS)
-        button_layout.addStretch()
+        main_layout.addWidget(build_footer_bar(self))
 
-        # Cancel button
-        cancel_btn = PushButton(translate(self._preview_lang_code, "settings.cancel"))
-        self._ui["cancel_btn"] = cancel_btn
-        cancel_btn.setIcon(FluentIcon.CANCEL)
-        cancel_btn.setFixedHeight(SIZES['button_height'])
-        cancel_btn.clicked.connect(self._cancel_changes)
-        cancel_btn.setEnabled(False)  # Disabled until changes are made
-        # Accessibility
-        cancel_btn.setAccessibleName(translate(self._preview_lang_code, "shortcuts.cancel"))
-        cancel_btn.setAccessibleDescription("Discard all unsaved changes and revert to saved settings")
+        self._update_save_status()
 
-        # Save button
-        save_btn = PrimaryPushButton(translate(self._preview_lang_code, "settings.save"))
-        self._ui["save_btn"] = save_btn
-        save_btn.setIcon(FluentIcon.SAVE)
-        save_btn.setFixedHeight(SIZES['button_height'])
-        save_btn.clicked.connect(self._save_all_settings)
-        save_btn.setEnabled(False)  # Disabled until changes are made
-        # Accessibility
-        save_btn.setAccessibleName(translate(self._preview_lang_code, "shortcuts.save"))
-        save_btn.setAccessibleDescription("Save all settings changes")
-
-        button_layout.addWidget(cancel_btn)
-        button_layout.addSpacing(12)
-        button_layout.addWidget(save_btn)
-        main_layout.addWidget(button_container)
-
-        from GUI_Qt.layouts.system import arrange_settings
-        arrange_settings(self)
+        # Settings should NOT show text background bars.
+        enforce_transparent_labels(self)
 
         # Connect all controls to mark dirty when changed
         self._connect_dirty_tracking()
+
+    def _update_active_section_from_scroll(self, _value: int | None = None) -> None:
+        """Highlight whichever section card is currently nearest the top of the viewport."""
+        if getattr(self, "_suppress_scroll_spy", False):
+            return
+        targets = getattr(self, "_section_targets", None)
+        if not targets or self.scroll is None or self.content_widget is None:
+            return
+        bar = self.scroll.verticalScrollBar()
+        scroll_y = bar.value()
+        max_scroll = bar.maximum()
+        if max_scroll > 0 and scroll_y >= max_scroll - 8:
+            best_button = targets[-1][0]
+        else:
+            best_button = min(
+                targets,
+                key=lambda pair: abs(
+                    pair[1].mapTo(self.content_widget, QPoint(0, 0)).y() - scroll_y
+                ),
+            )[0]
+        for button in self._section_buttons:
+            button.setChecked(button is best_button)
+
+    def _update_save_status(self) -> None:
+        if hasattr(self, "_save_status"):
+            self._save_status.setText(
+                self.main.i18n.tr("layout.unsaved" if self._is_dirty else "layout.saved")
+            )
 
     def _connect_dirty_tracking(self):
         """Connect all form controls to mark dirty state when changed"""
@@ -1036,11 +719,13 @@ class SettingsScreen(ResponsiveWidget, KeyboardNavigationMixin):
         )
         if not path:
             return
-        password, accepted = QInputDialog.getText(
+        from GUI_Qt.styles.fluent_compat import prompt_fluent_password
+        password, accepted = prompt_fluent_password(
             self,
             self.main.i18n.tr("settings.data.restore"),
             self.main.i18n.tr("settings.data.password"),
-            QLineEdit.EchoMode.Password,
+            ok_text=self.main.i18n.tr("settings.data.restore"),
+            cancel_text=self.main.i18n.tr("common.cancel"),
         )
         if not accepted:
             return
@@ -1252,6 +937,10 @@ class SettingsScreen(ResponsiveWidget, KeyboardNavigationMixin):
             field = getattr(self, name, None)
             if field is not None:
                 field.setMinimumWidth(field_minimum)
+
+    def _apply_theme(self):
+        """Alias for _on_theme_changed for uniform screen theming."""
+        self._on_theme_changed()
 
     def _on_theme_changed(self):
         """Handle theme change event from other screens"""

@@ -3,7 +3,7 @@ import json
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHeaderView, QTableWidget, QTableWidgetItem
-from qfluentwidgets import CaptionLabel
+from qfluentwidgets import CaptionLabel, PushButton
 
 from tools.orbea_automation.colour_attributes import load_colour_mapping
 from .tabs import OrbeaDisclosure
@@ -15,7 +15,7 @@ class OrbeaColourAttributePanel(OrbeaDisclosure):
     def __init__(self, screen, translate, parent=None):
         super().__init__(parent)
         self.screen, self.translate = screen, translate
-        self.catalogue = load_colour_mapping()
+        self.catalogue = None
         stored = screen._setting_get("orbea_colour_attribute_overrides", {})
         try:
             self.overrides = json.loads(stored) if isinstance(stored, str) else dict(stored)
@@ -28,14 +28,24 @@ class OrbeaColourAttributePanel(OrbeaDisclosure):
         self.summary.setWordWrap(True)
         self.body_layout.addWidget(self.hint)
         self.body_layout.addWidget(self.summary)
-        self.table = QTableWidget(len(self.catalogue.entries), 2)
+        self.reload = PushButton("")
+        self.reload.clicked.connect(self._reload)
+        self.body_layout.addWidget(self.reload)
+        self.table = QTableWidget(0, 2)
         self.table.setMinimumHeight(250)
         self.table.setMaximumHeight(380)
         self.table.setWordWrap(False)
         self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.itemChanged.connect(self._changed)
+        self.body_layout.addWidget(self.table)
+        self.refresh_mapping()
+        self.retranslate_ui()
+
+    def _populate_table(self):
         self.table.blockSignals(True)
+        self.table.setRowCount(len(self.catalogue.entries))
         for row, entry in enumerate(self.catalogue.entries):
             original = QTableWidgetItem(entry.orbea_colour)
             original.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
@@ -44,18 +54,26 @@ class OrbeaColourAttributePanel(OrbeaDisclosure):
             values = self.overrides.get(entry.id, entry.attribute_values)
             self.table.setItem(row, 1, QTableWidgetItem("; ".join(values) if isinstance(values, (list, tuple)) else ""))
         self.table.blockSignals(False)
-        self.table.itemChanged.connect(self._changed)
-        self.body_layout.addWidget(self.table)
-        self.refresh_mapping()
-        self.retranslate_ui()
 
     def refresh_mapping(self):
         try:
+            catalogue = load_colour_mapping()
+            self.catalogue = catalogue
+            self._populate_table()
             self.mapping = load_colour_mapping(self.overrides)
             self.error = ""
-        except (TypeError, ValueError) as error:
-            self.mapping, self.error = None, str(error)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            self.mapping = None
+            self.error = self.translate("colours_unavailable",
+                "Colour mapping unavailable: {error}. Orbea automation is available; model copying requires a valid colour mapping.",
+                error=str(error))
+            self.set_expanded(True)
+        self.table.setEnabled(self.catalogue is not None)
         self._summary()
+
+    def _reload(self):
+        self.refresh_mapping()
+        self.changed.emit()
 
     def _changed(self, item):
         if item.column() != 1:
@@ -78,4 +96,5 @@ class OrbeaColourAttributePanel(OrbeaDisclosure):
         self.hint.setText(self.translate("colours_hint", "Enter existing Pimbo attribute choices; separate multiple values with ;. Specification Spalva is never changed. Dash spacing and C. View spelling are normalised. Gloss/Matt labels distinguish finishes with different assignments; missing labels match only unambiguous paints."))
         self.table.setHorizontalHeaderLabels((self.translate("orbea_colour", "Orbea colour"),
                                               self.translate("colour_attribute", "Spalva attribute")))
+        self.reload.setText(self.translate("colours_reload", "Reload colour mapping"))
         self._summary()

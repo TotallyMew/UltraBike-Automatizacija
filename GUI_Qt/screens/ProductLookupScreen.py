@@ -14,15 +14,15 @@ from GUI_Qt.widgets.workspace import WorkspaceTabs
 class _GuardedLookupPanel:
     def __init__(self, main_window, host):
         self.lookup_host = host
-        super().__init__(main_window)
+        super().__init__(main_window, embedded=True)
 
     def _on_start_stop(self):
         if self._worker is not None and self._worker.isRunning():
             return super()._on_start_stop()
         host = self.lookup_host
         if not acquire_product_browser(self.main, host, worker=host._active_worker):
-            InfoBar.warning(title=self.tr("common.warning"),
-                            content=self.tr("kross.browser.busy"), parent=host)
+            InfoBar.warning(title=self.main.i18n.tr("common.warning"),
+                            content=self.main.i18n.tr("browser.busy"), parent=host)
             return
         try:
             super()._on_start_stop()
@@ -68,7 +68,6 @@ class ProductLookupScreen(ResponsiveWidget):
         layout = QVBoxLayout(self)
         from GUI_Qt.styles.screen_theme import PAGE_MARGINS, PAGE_SPACING, apply_screen_theme
         from GUI_Qt.widgets.workspace import bind_text
-        from GUI_Qt.layouts.tools import arrange_table_tool
         layout.setContentsMargins(*PAGE_MARGINS)
         layout.setSpacing(PAGE_SPACING)
         self.title = bind_text(TitleLabel(), self.main, "nav.product_lookup")
@@ -80,8 +79,6 @@ class ProductLookupScreen(ResponsiveWidget):
         self.panels = tuple(panel_type(main_window, self) for panel_type in self.PANEL_TYPES)
         self.tabs.setDocumentMode(True)
         for panel in self.panels:
-            panel.setProperty("embeddedWorkspace", True)
-            arrange_table_tool(panel)
             self.tabs.addTab(panel, "")
         layout.addWidget(self.tabs)
         self.retranslate_ui()
@@ -100,8 +97,10 @@ class ProductLookupScreen(ResponsiveWidget):
         if self._active_worker is not worker or worker.isRunning():
             return
         self._active_worker = None
-        release_product_browser(self.main, self)
-        self.tabs.tabBar().setEnabled(True)
+        try:
+            release_product_browser(self.main, self)
+        finally:
+            self.tabs.tabBar().setEnabled(True)
 
     def request_navigation_away(self):
         return self._active_worker is None or not self._active_worker.isRunning()

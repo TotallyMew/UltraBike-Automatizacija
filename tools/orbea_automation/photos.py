@@ -27,13 +27,12 @@ from PIL import Image
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .models import CancellationToken
+from .constants import ORBEA_ASSET_ROOT, ORBEA_HOST, ORBEA_PAGE_HOSTS
 from .image_store import OrbeaImageStore
+from .models import CancellationToken
+from .parsing import _decode_json_parse_value, _json_assignment, normalize_orbea_product_url
 
 
-ORBEA_HOST = "cms.orbea.com"
-ORBEA_PAGE_HOSTS = {ORBEA_HOST, "www.orbea.com"}
-ORBEA_ASSET_ROOT = f"https://{ORBEA_HOST}/custom"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -118,33 +117,6 @@ ProgressCallback = Callable[[OrbeaPhotoProgress], None]
 LogCallback = Callable[[str], None]
 
 
-def normalize_orbea_product_url(value: str) -> str:
-    """Return a canonical public Orbea product URL or raise ``ValueError``."""
-
-    raw = str(value or "").strip()
-    if raw and "://" not in raw:
-        raw = f"https://{raw}"
-    try:
-        parsed = urlsplit(raw)
-        port = parsed.port
-    except ValueError as error:
-        raise ValueError("Enter a valid Orbea product URL") from error
-    if (
-        parsed.scheme.lower() != "https"
-        or (parsed.hostname or "").rstrip(".").lower() not in ORBEA_PAGE_HOSTS
-        or parsed.username is not None
-        or parsed.password is not None
-        or port not in (None, 443)
-    ):
-        raise ValueError("Only public https://www.orbea.com product URLs are supported")
-    path = re.sub(r"/{2,}", "/", parsed.path or "").rstrip("/")
-    segments = [segment for segment in path.split("/") if segment]
-    if len(segments) < 2 or segments[0].lower() in {"api", "build", "custom"}:
-        raise ValueError("Enter a public Orbea bicycle product URL")
-    host = (parsed.hostname or "").rstrip(".").lower()
-    return urlunsplit(("https", host, path, "", ""))
-
-
 def unique_orbea_product_urls(
     values: Iterable[str],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -168,40 +140,6 @@ def _safe_filename(value: str, fallback: str) -> str:
     text = re.sub(r"[<>:\"/\\|?*\x00-\x1f]", "-", str(value or "").strip())
     text = re.sub(r"\s+", "_", text).strip(" ._-")
     return text[:120] or fallback
-
-
-def _decode_json_parse_value(raw: str) -> Any:
-    """Decode the argument of the page's ``JSON.parse('...')`` assignment."""
-
-    original = str(raw or "").strip()
-    error = None
-    # BeautifulSoup has already decoded the HTML attribute. Entities inside
-    # JSON values (e.g. a component's 29&quot; HTML) must survive until that
-    # component is rendered; decoding them first corrupts JSON string quoting.
-    for candidate in dict.fromkeys((original, html_module.unescape(original))):
-        try:
-            return json.loads(candidate)
-        except json.JSONDecodeError:
-            pass
-        # Orbea encodes quotes as \u0022 in a JS single-quoted string.
-        wrapped_body = re.sub(r'(?<!\\)"', r'\\"', candidate)
-        try:
-            decoded = json.loads(f'"{wrapped_body}"')
-            return json.loads(decoded)
-        except (json.JSONDecodeError, TypeError) as failure:
-            error = failure
-    raise ValueError("Orbea product configuration could not be decoded") from error
-
-
-def _json_assignment(source: str, name: str) -> Any:
-    match = re.search(
-        rf"\b{re.escape(name)}\s*=\s*JSON\.parse\(\s*'(.+?)'\s*\)\s*;",
-        source,
-        flags=re.DOTALL,
-    )
-    if not match:
-        return None
-    return _decode_json_parse_value(match.group(1))
 
 
 def _localized_name(value: Any, fallback: str) -> str:

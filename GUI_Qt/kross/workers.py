@@ -44,12 +44,15 @@ class KrossCollectionWorker(QThread):
         filters: PimboFilterSpec,
         output_root: Path,
         options: KrossCollectionOptions,
+        *, browser_count=1, browser_pool_factory=None,
     ) -> None:
         super().__init__()
         self.service_factory = service_factory
         self.filters = filters
         self.output_root = Path(output_root)
         self.options = options
+        self.browser_count = max(1, min(4, int(browser_count)))
+        self.browser_pool_factory = browser_pool_factory
         self._stop_requested = False
 
     def request_stop(self) -> None:
@@ -59,6 +62,11 @@ class KrossCollectionWorker(QThread):
     def run(self) -> None:
         try:
             service = self.service_factory()
+
+            if self.browser_count > 1:
+                from .parallel import collect_parallel
+                self.succeeded.emit(collect_parallel(self, service))
+                return
 
             def progress(current: int, total: int, message: str) -> None:
                 if self._stop_requested:
@@ -78,6 +86,11 @@ class KrossCollectionWorker(QThread):
             if not self._stop_requested:
                 self.failed.emit(str(error))
 
+    def _scan_progress(self, current, total, message):
+        if self._stop_requested:
+            raise RuntimeError('KROSS collection was stopped')
+        self.progress_changed.emit(current, total, message)
+
 
 class KrossSkuCollectionWorker(QThread):
     """Collect local packages from pasted SKUs, URLs, or SKU/URL pairs."""
@@ -93,6 +106,7 @@ class KrossSkuCollectionWorker(QThread):
         inputs: Iterable[Any],
         output_root: Path,
         options: KrossCollectionOptions,
+        *, browser_count=1, browser_pool_factory=None,
     ) -> None:
         super().__init__()
         self.service_factory = service_factory
@@ -100,6 +114,8 @@ class KrossSkuCollectionWorker(QThread):
         self.skus = self.inputs  # Compatibility with the original SKU-only worker.
         self.output_root = Path(output_root)
         self.options = options
+        self.browser_count = max(1, min(4, int(browser_count)))
+        self.browser_pool_factory = browser_pool_factory
         self._stop_requested = False
 
     def request_stop(self) -> None:
@@ -109,6 +125,11 @@ class KrossSkuCollectionWorker(QThread):
     def run(self) -> None:
         try:
             service = self.service_factory()
+
+            if self.browser_count > 1:
+                from .parallel import collect_parallel
+                self.succeeded.emit(collect_parallel(self, service, manual=True))
+                return
 
             def progress(current: int, total: int, message: str) -> None:
                 if self._stop_requested:
@@ -168,6 +189,8 @@ class KrossUploadWorker(QThread):
     item_finished = Signal(object)
     completed = Signal()
     failed = Signal(str)
+    product_started = Signal(object)
+    stage_changed = Signal(object, str, str, str)
 
     def __init__(
         self,
@@ -175,12 +198,19 @@ class KrossUploadWorker(QThread):
         matches: Iterable[KrossMatch],
         output_root: Path | None,
         options: KrossWorkflowOptions | None = None,
+        *,
+        refresh_tables: bool = False,
+        browser_count=1,
+        browser_pool_factory=None,
     ) -> None:
         super().__init__()
         self.service_factory = service_factory
         self.matches = tuple(matches)
         self.output_root = Path(output_root) if output_root is not None else None
         self.options = options or self.options_type()
+        self.refresh_tables = refresh_tables
+        self.browser_count = max(1, min(4, int(browser_count)))
+        self.browser_pool_factory = browser_pool_factory
         self._stop_requested = False
         self.results = []
         self._batch_error = ""
@@ -191,6 +221,10 @@ class KrossUploadWorker(QThread):
 
     def run(self) -> None:
         try:
+            if self.browser_count > 1 and len(self.matches) > 1:
+                from .parallel import upload_parallel
+                upload_parallel(self)
+                return
             if len(self.matches) > 1 and not self.options.allows_multiple_products:
                 raise ValueError(
                     "A run without Save can target only one PIMBO product at a time"
@@ -199,6 +233,9 @@ class KrossUploadWorker(QThread):
             prepare_batch = getattr(service, "prepare_upload_batch", None)
             if callable(prepare_batch):
                 prepare_batch(self.matches, progress=self.progress_changed.emit)
+            if self.refresh_tables:
+                service.refresh_local_tables(self.matches, progress=self.progress_changed.emit,
+                    cancelled=lambda: self._stop_requested)
             for index, match in enumerate(self.matches, start=1):
                 if self._stop_requested:
                     break
@@ -254,8 +291,18 @@ class KrossUploadWorker(QThread):
             self._emit_completed()
 
     def _upload_one(self, service, match):
+        self.product_started.emit(match)
+        worker = self
+
+        class Progress:
+            def __call__(self, message):
+                worker.progress_changed.emit(str(message))
+
+            def stage_changed(self, stage, state, detail=''):
+                worker.stage_changed.emit(match, stage, state, str(detail))
+
         return service.upload_and_save(match, self.output_root,
-                                       options=self.options, progress=self.progress_changed.emit)
+                                       options=self.options, progress=Progress())
 
     def _emit_completed(self):
         self.completed.emit()

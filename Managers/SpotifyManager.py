@@ -99,11 +99,21 @@ class SpotifyManager:
             else self.DEFAULT_CLIENT_ID
         )
         self.client_id = str(client_id or configured or self.DEFAULT_CLIENT_ID).strip()
+        self._owns_http = http_session is None
         self.http = http_session or requests.Session()
         self._now = now or _utc_now
         self._access_token: str | None = None
         self._access_expires_at: datetime | None = None
+        self._auth_generation = 0
         self._network_lock = threading.RLock()
+
+    def close(self) -> None:
+        """Close the owned HTTP session if created internally."""
+        if self._owns_http and hasattr(self.http, "close"):
+            try:
+                self.http.close()
+            except Exception:
+                pass
 
     # ---------------------------------------------------------- authorization
     @staticmethod
@@ -179,12 +189,14 @@ class SpotifyManager:
     def _protect(self, value: str) -> str:
         if self.session_manager is None:
             raise SpotifyError("Secure token storage is unavailable")
-        return self.session_manager._encrypt(value)
+        encrypt = getattr(self.session_manager, "encrypt_secret", None) or self.session_manager._encrypt
+        return encrypt(value)
 
     def _unprotect(self, value: str) -> str:
         if self.session_manager is None:
             raise SpotifyError("Secure token storage is unavailable")
-        return self.session_manager._decrypt(value)
+        decrypt = getattr(self.session_manager, "decrypt_secret", None) or self.session_manager._decrypt
+        return decrypt(value)
 
     def _save_connection(self, refresh_token: str, profile: dict[str, Any] | None = None) -> None:
         profile = profile or {}
@@ -236,6 +248,7 @@ class SpotifyManager:
 
     def refresh_access_token(self, *, force: bool = False) -> str:
         with self._network_lock:
+            generation = self._auth_generation
             if (
                 not force
                 and self._access_token
@@ -251,6 +264,8 @@ class SpotifyManager:
                     "client_id": self.client_id,
                 }
             )
+            if self._auth_generation != generation or not self.is_connected():
+                raise SpotifyNotConnectedError("Spotify account was disconnected")
             self._adopt_access_token(token)
             replacement = str(token.get("refresh_token") or "")
             if replacement and replacement != refresh_token:
@@ -272,10 +287,12 @@ class SpotifyManager:
         return dict(row) if row else None
 
     def disconnect(self) -> None:
-        with self.db.write_lock, self.db.conn:
-            self.db.conn.execute("DELETE FROM spotify_auth WHERE singleton_id=1")
-        self._access_token = None
-        self._access_expires_at = None
+        with self._network_lock:
+            self._auth_generation += 1
+            with self.db.write_lock, self.db.conn:
+                self.db.conn.execute("DELETE FROM spotify_auth WHERE singleton_id=1")
+            self._access_token = None
+            self._access_expires_at = None
 
     # --------------------------------------------------------------- web API
     @staticmethod
@@ -466,30 +483,30 @@ class SpotifyManager:
         context = play.get("context") if isinstance(play.get("context"), dict) else {}
 
         # A current-playback poll and the later recently-played entry can differ
-        # by a few seconds.  Merge those observations rather than double count.
-        existing = self.db.conn.execute(
-            """
-            SELECT id, session_id FROM spotify_plays
-            WHERE track_id=?
-              AND ABS((julianday(played_at) - julianday(?)) * 86400.0) <= 30
-            ORDER BY ABS((julianday(played_at) - julianday(?)) * 86400.0)
-            LIMIT 1
-            """,
-            (track_id, played_stamp, played_stamp),
-        ).fetchone()
-        if existing:
-            if session_id is not None and existing["session_id"] is None:
-                with self.db.write_lock, self.db.conn:
+        # by a few seconds. Merge atomically under write_lock so concurrent
+        # polls never race into a UNIQUE(track_id, played_at) IntegrityError.
+        with self.db.write_lock, self.db.conn:
+            existing = self.db.conn.execute(
+                """
+                SELECT id, session_id FROM spotify_plays
+                WHERE track_id=?
+                  AND ABS((julianday(played_at) - julianday(?)) * 86400.0) <= 30
+                ORDER BY ABS((julianday(played_at) - julianday(?)) * 86400.0)
+                LIMIT 1
+                """,
+                (track_id, played_stamp, played_stamp),
+            ).fetchone()
+            if existing:
+                if session_id is not None and existing["session_id"] is None:
                     self.db.conn.execute(
                         "UPDATE spotify_plays SET session_id=? WHERE id=?",
                         (session_id, int(existing["id"])),
                     )
-            return False
+                return False
 
-        with self.db.write_lock, self.db.conn:
             cursor = self.db.conn.execute(
                 """
-                INSERT INTO spotify_plays
+                INSERT OR IGNORE INTO spotify_plays
                     (track_id, track_name, artist_display, album_name, duration_ms,
                      played_at, session_id, context_uri, context_type, recorded_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -507,6 +524,8 @@ class SpotifyManager:
                     _utc_iso(self._now()),
                 ),
             )
+            if cursor.rowcount == 0:
+                return False
             play_id = int(cursor.lastrowid)
             for order, artist in enumerate(artists):
                 name = str(artist.get("name") or "").strip()

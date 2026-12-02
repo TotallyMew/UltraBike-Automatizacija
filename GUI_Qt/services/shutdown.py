@@ -6,10 +6,12 @@ from qfluentwidgets import MessageBox
 
 class ShutdownService:
     SCREEN_ATTRIBUTES = (
-        "product_lookup_screen", "brand_url_screen", "brand_image_screen", "basso_images_screen", "pinarello_images_screen",
-        "spec_checker_screen", "castelli_url_getter_screen",
-        "castelli_image_downloader_screen", "abus_url_getter_screen",
-        "oakley_url_getter_screen", "orbea_screen", "kross_screen", "factor_screen",
+        "product_lookup_screen",
+        "brand_url_screen",
+        "brand_image_screen",
+        "orbea_screen",
+        "kross_screen",
+        "factor_screen",
     )
 
     def __init__(self, main_window):
@@ -91,18 +93,25 @@ class ShutdownService:
                 return False
 
             # WebDriver startup/navigation can be inside an uninterruptible
-            # native call.  During application shutdown this temporary login
-            # worker owns no user data, so terminate it rather than trapping
-            # the whole application behind that call.
+            # native call. Never call QThread.terminate() (which can wedge C++
+            # locks/GIL); instead detach the temporary login worker with a
+            # warning so shutdown can proceed cleanly.
             try:
-                worker.terminate()
-                if not worker.wait(1500):
-                    return False
+                worker.requestInterruption()
+                try:
+                    worker.setParent(None)
+                except Exception:
+                    pass
+                detached = getattr(self.main, "_detached_workers", None)
+                if detached is None:
+                    detached = []
+                    self.main._detached_workers = detached
+                detached.append(worker)
                 logger = getattr(self.main, "logger", None)
                 if logger is not None:
                     logger.log(
                         "ShutdownService",
-                        "Forced a blocked PIMBO login check to stop during shutdown",
+                        "Detached a blocked PIMBO login check during shutdown",
                     )
             except Exception:
                 return False

@@ -43,6 +43,7 @@ from qfluentwidgets import (
 )
 
 from GUI_Qt.widgets.ResponsiveWidget import ResponsiveWidget
+from GUI_Qt.widgets.workspace import WorkspaceColumns, card, heading
 from GUI_Qt.styles.theme_config import COLORS, FONTS, RADII, SIZES, get_surface_color, get_text_color
 from GUI_Qt.styles.screen_theme import (
     PAGE_MARGINS,
@@ -65,8 +66,16 @@ DEFAULT_PINARELLO_URL_PLACEHOLDER = "pinarello.com/..."
 class ColorIndicatorWidget(QFrame):
     """Small colored circle widget for table cells"""
 
-    def __init__(self, color_hex: str, parent=None):
+    def __init__(self, color_hex: str, color_name: str = "", parent=None):
+        if isinstance(color_name, QWidget) and parent is None:
+            parent = color_name
+            color_name = ""
         super().__init__(parent)
+        self.color_hex = color_hex
+        self.color_name = (color_name or "").strip()
+        label = self.color_name or str(color_hex or "")
+        self.setToolTip(label)
+        self.setAccessibleName(f"Color: {label}" if label else "Color indicator")
         self.setFixedSize(20, 20)
         self.setStyleSheet(f"""
             QFrame {{
@@ -77,53 +86,71 @@ class ColorIndicatorWidget(QFrame):
         """)
 
 
+import threading
+
+
 class PinarelloPreviewWorker(QThread):
     """Worker thread for previewing variants without downloading"""
     progress = Signal(str)
-    finished = Signal(bool, str, object)  # success, message, preview_data
+    completed = Signal(bool, str, object)  # success, message, preview_data
 
     def __init__(self, driver, url: str, wait_s: int, tr):
         super().__init__()
         self.driver = driver
         self.url = url
         self.wait_s = wait_s
-        self.tr = tr
+        self._t = tr
+        self._stop_event = threading.Event()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+        self.requestInterruption()
 
     def run(self):
         try:
-            from pinarello_image_downloader import PinarelloScraper
+            from tools.pinarello_image_downloader import PinarelloScraper
 
             if not self.url:
-                self.finished.emit(False, self.tr("pinarello.images.url.invalid"), None)
+                self.completed.emit(False, self._t("pinarello.images.url.invalid"), None)
                 return
 
-            self.progress.emit(self.tr("pinarello.images.preview.fetching"))
+            if self._stop_event.is_set() or self.isInterruptionRequested():
+                self.completed.emit(False, self._t("pinarello.images.preview.failed", error="Cancelled"), None)
+                return
+
+            self.progress.emit(self._t("pinarello.images.preview.fetching"))
 
             downloader = PinarelloScraper(
                 url=self.url,
                 log=self.progress.emit
             )
-
-            preview_data = downloader.preview_variants()
+            try:
+                preview_data = downloader.preview_variants()
+            finally:
+                if hasattr(downloader, "session"):
+                    try:
+                        downloader.session.close()
+                    except Exception:
+                        pass
 
             variant_count = len(preview_data.get('variants', []))
             extra_count = preview_data.get('extra_count', 0)
             self.progress.emit(
-                self.tr("pinarello.images.preview.found",
+                self._t("pinarello.images.preview.found",
                        variants=variant_count,
                        extras=extra_count)
             )
 
-            self.finished.emit(True, self.tr("pinarello.images.preview.success"), preview_data)
+            self.completed.emit(True, self._t("pinarello.images.preview.success"), preview_data)
 
         except Exception as e:
-            self.finished.emit(False, self.tr("pinarello.images.preview.failed", error=str(e)), None)
+            self.completed.emit(False, self._t("pinarello.images.preview.failed", error=str(e)), None)
 
 
 class PinarelloImageWorker(QThread):
     progress_text = Signal(str)  # Text messages
     progress_data = Signal(dict)  # Structured progress updates
-    finished = Signal(bool, str, object)  # success, message, results
+    completed = Signal(bool, str, object)  # success, message, results
 
     def __init__(self, driver, url: str, output_dir: str, wait_s: int, tr, selected_variant_ids: List[str] = None):
         super().__init__()
@@ -131,24 +158,34 @@ class PinarelloImageWorker(QThread):
         self.url = url
         self.output_dir = output_dir
         self.wait_s = wait_s
-        self.tr = tr
+        self._t = tr
         self.selected_variant_ids = selected_variant_ids
+        self._stop_event = threading.Event()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+        self.requestInterruption()
 
     def run(self):
+        downloader = None
         try:
-            from pinarello_image_downloader import PinarelloScraper
+            from tools.pinarello_image_downloader import PinarelloScraper
 
             if not self.url:
-                self.finished.emit(False, self.tr("pinarello.images.url.invalid"), None)
+                self.completed.emit(False, self._t("pinarello.images.url.invalid"), None)
                 return
 
             if not self.output_dir:
-                self.finished.emit(False, self.tr("pinarello.images.output.invalid"), [])
+                self.completed.emit(False, self._t("pinarello.images.output.invalid"), [])
+                return
+
+            if self._stop_event.is_set() or self.isInterruptionRequested():
+                self.completed.emit(False, self._t("pinarello.images.failed", error="Cancelled"), [])
                 return
 
             os.makedirs(self.output_dir, exist_ok=True)
 
-            self.progress_text.emit(self.tr("pinarello.images.status.starting"))
+            self.progress_text.emit(self._t("pinarello.images.status.starting"))
 
             # Create progress callback that emits both text and structured data
             def progress_callback(msg: str):
@@ -161,6 +198,9 @@ class PinarelloImageWorker(QThread):
 
             # Load page and get variants
             html = downloader.fetch_page()
+            if self._stop_event.is_set() or self.isInterruptionRequested():
+                self.completed.emit(False, self._t("pinarello.images.failed", error="Cancelled"), [])
+                return
             downloader.parse_page(html)
 
             total_variants = len(downloader.variants)
@@ -208,24 +248,36 @@ class PinarelloImageWorker(QThread):
             )
 
             self.progress_text.emit("")
-            self.progress_text.emit(self.tr("pinarello.images.done"))
+            self.progress_text.emit(self._t("pinarello.images.done"))
 
-            self.finished.emit(True, self.tr("pinarello.images.done"), res)
+            self.completed.emit(True, self._t("pinarello.images.done"), res)
 
         except Exception as e:
             self.progress_text.emit("")
             self.progress_text.emit(f"ERROR: {str(e)}")
-            self.finished.emit(False, self.tr("pinarello.images.failed", error=str(e)), [])
+            self.completed.emit(False, self._t("pinarello.images.failed", error=str(e)), [])
+        finally:
+            if downloader is not None and hasattr(downloader, "session"):
+                try:
+                    downloader.session.close()
+                except Exception:
+                    pass
 
 
 class PinarelloImageScreen(ResponsiveWidget):
-    def __init__(self, main_window, parent=None):
+    def __init__(self, main_window, parent=None, *, embedded: bool = False):
         super().__init__(parent)
         self.main = main_window
+        self._embedded = embedded
+        if embedded:
+            self.setProperty("embeddedWorkspace", True)
         self.worker: PinarelloImageWorker | None = None
         self.preview_worker: PinarelloPreviewWorker | None = None
         self.preview_data: Dict | None = None
         self.download_start_time: float = 0
+        self.title_label: TitleLabel | None = None
+        self.content_layout: QHBoxLayout | None = None
+        self._workspace: WorkspaceColumns | None = None
         self._init_ui()
         qconfig.themeChangedFinished.connect(self._on_theme_changed)
 
@@ -256,31 +308,11 @@ class PinarelloImageScreen(ResponsiveWidget):
 
         # Main layout (on content widget)
         main_layout = QVBoxLayout(self.content_widget)
-        main_layout.setContentsMargins(*PAGE_MARGINS)
+        if self._embedded:
+            main_layout.setContentsMargins(0, 0, 0, 0)
+        else:
+            main_layout.setContentsMargins(*PAGE_MARGINS)
         main_layout.setSpacing(PAGE_SPACING)
-
-        # Header
-        header = QHBoxLayout()
-        title_container = QHBoxLayout()
-        title_container.setSpacing(ICON_TEXT_GAP)
-
-        title_icon = IconWidget(FluentIcon.ALBUM)
-        title_icon.setFixedSize(SIZES['icon_lg'], SIZES['icon_lg'])
-
-        self.title_label = TitleLabel("")
-        title_container.addWidget(title_icon)
-        title_container.addWidget(self.title_label)
-        header.addLayout(title_container)
-        header.addStretch()
-        main_layout.addLayout(header)
-
-        # Two-column layout (40% / 60%)
-        self.content_layout = QHBoxLayout()
-        self.content_layout.setSpacing(PAGE_SPACING)
-
-        # LEFT COLUMN: Controls
-        left_column = QVBoxLayout()
-        left_column.setSpacing(CONTENT_SPACING)
 
         # URL Card
         url_card = CardWidget()
@@ -306,8 +338,6 @@ class PinarelloImageScreen(ResponsiveWidget):
         self.preview_btn.setIcon(FluentIcon.VIEW.icon())
         self.preview_btn.clicked.connect(self._preview_variants)
         url_layout.addWidget(self.preview_btn)
-
-        left_column.addWidget(url_card)
 
         # Variant Table Card
         self.variant_card = CardWidget()
@@ -364,7 +394,6 @@ class PinarelloImageScreen(ResponsiveWidget):
         self.variant_table.setMaximumHeight(350)  # Cap at 350px to enable scrolling with many variants
 
         variant_layout.addWidget(self.variant_table)
-        left_column.addWidget(self.variant_card)
 
         # Output Directory Card
         output_card = CardWidget()
@@ -392,12 +421,6 @@ class PinarelloImageScreen(ResponsiveWidget):
         out_row.addWidget(self.browse_btn)
         output_layout.addLayout(out_row)
 
-        left_column.addWidget(output_card)
-
-        # Action button
-        action_row = QHBoxLayout()
-        action_row.setSpacing(CONTENT_SPACING)
-
         self.run_btn = PrimaryPushButton("")
         self.run_btn.setIcon(FluentIcon.PLAY.icon())
         self.run_btn.setMinimumHeight(44)
@@ -406,16 +429,6 @@ class PinarelloImageScreen(ResponsiveWidget):
         self.progress_ring = IndeterminateProgressRing()
         self.progress_ring.setFixedSize(32, 32)
         self.progress_ring.setVisible(False)
-
-        action_row.addWidget(self.run_btn, 1)
-        action_row.addWidget(self.progress_ring)
-
-        left_column.addLayout(action_row)
-        left_column.addStretch(1)
-
-        # RIGHT COLUMN: Progress Dashboard
-        right_column = QVBoxLayout()
-        right_column.setSpacing(CONTENT_SPACING)
 
         # Main Progress Card
         progress_card = CardWidget()
@@ -469,8 +482,6 @@ class PinarelloImageScreen(ResponsiveWidget):
         self.toggle_details_btn.clicked.connect(self._toggle_details)
         progress_layout.addWidget(self.toggle_details_btn)
 
-        right_column.addWidget(progress_card)
-
         # Details log (hidden by default)
         self.detail_log = PlainTextEdit()
         self.detail_log.setReadOnly(True)
@@ -489,8 +500,6 @@ class PinarelloImageScreen(ResponsiveWidget):
             }}
         """)
 
-        right_column.addWidget(self.detail_log)
-
         # Summary card (shown after completion)
         self.summary_card = CardWidget()
         self.summary_card.setBorderRadius(RADII['md'])
@@ -507,14 +516,66 @@ class PinarelloImageScreen(ResponsiveWidget):
         self.summary_text.setWordWrap(True)
         summary_layout.addWidget(self.summary_text)
 
-        right_column.addWidget(self.summary_card)
-        right_column.addStretch(1)
+        if self._embedded:
+            workspace = WorkspaceColumns()
+            self._workspace = workspace
+            main_layout.addWidget(workspace)
 
-        # Add columns to content
-        self.content_layout.addLayout(left_column, 2)
-        self.content_layout.addLayout(right_column, 3)
+            workspace.main_layout.addWidget(url_card)
+            workspace.main_layout.addWidget(output_card)
+            workspace.main_layout.addWidget(self.variant_card)
+            workspace.main_layout.addWidget(self.summary_card)
+            workspace.main_layout.addWidget(self.detail_log)
+            workspace.main_layout.addStretch()
 
-        main_layout.addLayout(self.content_layout, 1)
+            run_card, run_box = card()
+            run_box.addWidget(heading(self.main, "layout.run"))
+            run_box.addWidget(self.run_btn)
+            run_box.addWidget(self.progress_ring)
+            workspace.side_layout.addWidget(run_card)
+            workspace.side_layout.addWidget(progress_card)
+            workspace.side_layout.addStretch()
+        else:
+            header = QHBoxLayout()
+            title_container = QHBoxLayout()
+            title_container.setSpacing(ICON_TEXT_GAP)
+
+            title_icon = IconWidget(FluentIcon.ALBUM)
+            title_icon.setFixedSize(SIZES['icon_lg'], SIZES['icon_lg'])
+
+            self.title_label = TitleLabel("")
+            title_container.addWidget(title_icon)
+            title_container.addWidget(self.title_label)
+            header.addLayout(title_container)
+            header.addStretch()
+            main_layout.addLayout(header)
+
+            self.content_layout = QHBoxLayout()
+            self.content_layout.setSpacing(PAGE_SPACING)
+
+            left_column = QVBoxLayout()
+            left_column.setSpacing(CONTENT_SPACING)
+            left_column.addWidget(url_card)
+            left_column.addWidget(self.variant_card)
+            left_column.addWidget(output_card)
+
+            action_row = QHBoxLayout()
+            action_row.setSpacing(CONTENT_SPACING)
+            action_row.addWidget(self.run_btn, 1)
+            action_row.addWidget(self.progress_ring)
+            left_column.addLayout(action_row)
+            left_column.addStretch(1)
+
+            right_column = QVBoxLayout()
+            right_column.setSpacing(CONTENT_SPACING)
+            right_column.addWidget(progress_card)
+            right_column.addWidget(self.detail_log)
+            right_column.addWidget(self.summary_card)
+            right_column.addStretch(1)
+
+            self.content_layout.addLayout(left_column, 2)
+            self.content_layout.addLayout(right_column, 3)
+            main_layout.addLayout(self.content_layout, 1)
 
         # Apply theme
         apply_screen_theme(
@@ -589,7 +650,8 @@ class PinarelloImageScreen(ResponsiveWidget):
 
     def retranslate_ui(self):
         tr = self.main.i18n.tr
-        self.title_label.setText(tr("pinarello.images.title"))
+        if self.title_label is not None:
+            self.title_label.setText(tr("pinarello.images.title"))
         self.url_label.setText(tr("pinarello.images.url.label"))
         self.url_caption.setText(tr("pinarello.images.url.caption"))
         self.url_field.setPlaceholderText(tr("pinarello.images.url.placeholder"))
@@ -648,7 +710,7 @@ class PinarelloImageScreen(ResponsiveWidget):
         if hasattr(self, 'content_widget') and self.content_widget.layout():
             self.content_widget.layout().setContentsMargins(*margins)
             self.content_widget.layout().setSpacing(spacing)
-        if hasattr(self, "content_layout"):
+        if self.content_layout is not None:
             self.content_layout.setDirection(
                 QBoxLayout.Direction.TopToBottom
                 if breakpoint in ("xs", "sm")
@@ -773,7 +835,7 @@ class PinarelloImageScreen(ResponsiveWidget):
             tr=tr,
         )
         self.preview_worker.progress.connect(self._append_log)
-        self.preview_worker.finished.connect(self._on_preview_finished)
+        self.preview_worker.completed.connect(self._on_preview_finished)
         if hasattr(self.main, "track_worker"):
             self.main.track_worker(self.preview_worker, "image_tool", "pinarello_images")
         self.preview_worker.start()
@@ -849,7 +911,7 @@ class PinarelloImageScreen(ResponsiveWidget):
             color_hex = self._extract_color_hint(variant)
             color_widget = QWidget()
             color_layout = QHBoxLayout(color_widget)
-            color_layout.addWidget(ColorIndicatorWidget(color_hex))
+            color_layout.addWidget(ColorIndicatorWidget(color_hex, color_name=variant.get('name', '')))
             color_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
             color_layout.setContentsMargins(0, 0, 0, 0)
             self.variant_table.setCellWidget(row, 1, color_widget)
@@ -967,7 +1029,7 @@ class PinarelloImageScreen(ResponsiveWidget):
         )
         self.worker.progress_text.connect(self._append_log)
         self.worker.progress_data.connect(self._update_progress)
-        self.worker.finished.connect(self._on_finished)
+        self.worker.completed.connect(self._on_finished)
         if hasattr(self.main, "track_worker"):
             self.main.track_worker(
                 self.worker, "image_tool", "pinarello_images", output_path=output_dir

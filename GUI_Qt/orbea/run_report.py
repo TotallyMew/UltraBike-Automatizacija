@@ -15,7 +15,8 @@ from qfluentwidgets import (
 
 from GUI_Qt.styles.theme_config import get_accent_colors, get_status_text_color, get_subtle_border, get_surface_color, get_text_color
 from GUI_Qt.styles.screen_theme import apply_screen_palette
-from tools.orbea_automation.run_report import STAGE_LABELS
+from GUI_Qt.widgets.EmptyStateWidget import bind_debounced_search
+from tools.orbea_automation.run_report import STAGE_LABELS, product_name
 from .flow_layout import FlowLayout
 
 
@@ -28,6 +29,7 @@ class OrbeaRunReportDialog(QDialog):
     def __init__(self, panel):
         super().__init__(panel.screen)
         self.panel = panel
+        self.stage_labels = getattr(panel, 'report_stage_labels', STAGE_LABELS)
         self.report = None
         self.affected_keys = None
         self._visible_entries = []
@@ -129,7 +131,7 @@ class OrbeaRunReportDialog(QDialog):
         self.product_search = LineEdit()
         self.product_search.setPlaceholderText(self._t("product_search", "Search SKU or product"))
         self.product_search.setMinimumWidth(240)
-        self.product_search.textChanged.connect(self._refresh_products)
+        bind_debounced_search(self.product_search, self._refresh_products, delay_ms=200, enable_clear_button=True)
         product_tools.addWidget(self.product_search)
         self.products = self._table(("SKU", "Product", "Status", "Steps completed"))
         self.products.setMinimumHeight(190)
@@ -150,7 +152,7 @@ class OrbeaRunReportDialog(QDialog):
         step_widget = QWidget()
         self.step_layout = FlowLayout(step_widget)
         self.step_labels = {}
-        for stage, label in STAGE_LABELS.items():
+        for stage, label in self.stage_labels.items():
             chip = QLabel(label)
             chip.setProperty("ubAllowBg", True)
             self.step_labels[stage] = chip
@@ -215,7 +217,8 @@ class OrbeaRunReportDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(500)
         self._timer.timeout.connect(self._tick)
-        qconfig.themeChangedFinished.connect(self.apply_theme)
+        from GUI_Qt.widgets.workspace import connect_signal
+        connect_signal(qconfig.themeChangedFinished, self, self.apply_theme)
         self.apply_theme()
 
     def _t(self, key, fallback, **kwargs):
@@ -279,7 +282,7 @@ class OrbeaRunReportDialog(QDialog):
             combo.clear()
         self.log_product.addItem(self._t("all_products", "All products"), userData="")
         for match in report.matches:
-            self.step_product.addItem(f"{match.sku} · {match.pimbo_product_name or match.orbea_product_name}", userData=report.key(match))
+            self.step_product.addItem(f"{match.sku} · {product_name(match)}", userData=report.key(match))
         for sku in dict.fromkeys(match.sku for match in report.matches):
             self.log_product.addItem(sku, userData=sku)
         for combo in (self.step_product, self.log_product):
@@ -365,7 +368,7 @@ class OrbeaRunReportDialog(QDialog):
         hidden_input = False
         for row, group in enumerate(groups):
             summary = group["summary"]
-            for column, text in enumerate((STAGE_LABELS.get(summary.stage, summary.stage or "Product / preflight"), str(len(group["products"])), summary.headline)):
+            for column, text in enumerate((self.stage_labels.get(summary.stage, summary.stage or "Product / preflight"), str(len(group["products"])), summary.headline)):
                 item = QTableWidgetItem(text)
                 item.setData(Qt.ItemDataRole.UserRole, group)
                 self.failures.setItem(row, column, item)
@@ -400,7 +403,7 @@ class OrbeaRunReportDialog(QDialog):
                 continue
             if wanted not in {"all", "warnings", status}:
                 continue
-            name = match.pimbo_product_name or match.orbea_product_name
+            name = product_name(match)
             if self.product_search.text().casefold() not in f"{match.sku} {name}".casefold():
                 continue
             steps = sum(value == "done" for value in report.states[key].values())
@@ -430,7 +433,7 @@ class OrbeaRunReportDialog(QDialog):
             background = get_accent_colors(dark)["base"] if state == "running" else get_surface_color(dark)
             if state == "running":
                 color = get_accent_colors(dark)["text"]
-            label.setText(f"{symbols[state]} {self.panel._t('stage.' + stage, STAGE_LABELS[stage])}")
+            label.setText(f"{symbols[state]} {self.panel._t('stage.' + stage, self.stage_labels[stage])}")
             label.setToolTip(state.capitalize())
             label.setStyleSheet(f"font-size: 13px; padding: 7px 10px; border-radius: 5px; border: 1px {'dashed' if state in {'pending', 'skipped'} else 'solid'} {get_subtle_border(dark)}; color: {color}; background: {background};")
         self.now.setText(self._t("steps", "Steps for {sku}", sku=self.step_product.currentText().split(" · ")[0]))
@@ -464,7 +467,7 @@ class OrbeaRunReportDialog(QDialog):
         self.log.setRowCount(len(self._visible_entries))
         for row in range(reused, len(self._visible_entries)):
             entry = self._visible_entries[row]
-            values = (entry.timestamp[11:19], entry.level.capitalize(), entry.product or "Run", STAGE_LABELS.get(entry.stage, entry.stage), entry.message + ("  [technical details]" if entry.technical else ""))
+            values = (entry.timestamp[11:19], entry.level.capitalize(), entry.product or "Run", self.stage_labels.get(entry.stage, entry.stage), entry.message + ("  [technical details]" if entry.technical else ""))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if entry.level != "info":

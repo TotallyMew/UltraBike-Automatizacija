@@ -6,10 +6,10 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from Managers.PimboProductEditor import PimAutomationError, PimPreparationResult, PimPreparationStatus, PimboProductEditor
-from tools.kross_automation.service import KrossPimboClient, KrossWorkflowOptions
-from tools.kross_automation.specifications import KrossSpecificationPlan, sort_kross_frame_sizes
-from tools.orbea_automation.checkpoint import atomic_write_json, utc_now
-from tools.supplier_upload import SupplierUploadWorkflow
+from tools.pimbo_automation.checkpoint import atomic_write_json, utc_now
+from tools.pimbo_automation.pimbo_client import SupplierPimboClient
+from tools.pimbo_automation.specifications import SpecificationPlan, sort_frame_sizes
+from tools.pimbo_automation.workflow import SupplierUploadWorkflow, SupplierWorkflowOptions
 
 from .catalogue import FactorCatalogue, geometry_data, render_geometry, specifications
 from .workbook import FactorRow, parse_name
@@ -50,7 +50,7 @@ class FactorProductData:
 
 
 @dataclass(frozen=True)
-class FactorWorkflowOptions(KrossWorkflowOptions):
+class FactorWorkflowOptions(SupplierWorkflowOptions):
     size_tables: bool = False
 
 
@@ -75,10 +75,10 @@ def build_specification_plan(name, sizes, text, *, translator=None, product=None
     values = [("Modelis", parsed.model), ("Spalva", parsed.colour)]
     if parsed.wheel_size:
         values.append(("Ratų dydis", parsed.wheel_size))
-    if ordered := sort_kross_frame_sizes(sizes):
+    if ordered := sort_frame_sizes(sizes):
         values.append(("Galimi rėmo dydžiai", ", ".join(ordered)))
     source = "\n".join(f"{key}: {value}" for key, value in values) + "\n" + text if text.strip() else ""
-    return KrossSpecificationPlan(tuple(values), source)
+    return SpecificationPlan(tuple(values), source)
 
 
 class FactorCollectionService:
@@ -183,7 +183,7 @@ class _SavedSources:
         raise ValueError("Collect Factor geometry before uploading it")
 
 
-class FactorPimboClient(KrossPimboClient):
+class FactorPimboClient(SupplierPimboClient):
     """Resolve an exact SKU and read its Lithuanian mapping title."""
     def __init__(self, driver, *, editor_factory=PimboProductEditor):
         super().__init__(driver)

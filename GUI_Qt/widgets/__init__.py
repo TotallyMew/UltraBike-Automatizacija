@@ -12,9 +12,23 @@ from PySide6.QtWidgets import QApplication, QMenu
 from qfluentwidgets import InfoBar, InfoBarPosition, PushButton, FluentIcon
 
 
+def _resolve_tr(widget):
+    curr = widget
+    while curr is not None:
+        main = getattr(curr, "main", None)
+        i18n = getattr(main, "i18n", None) if main is not None else getattr(curr, "i18n", None)
+        if i18n is not None and hasattr(i18n, "tr"):
+            return i18n.tr
+        curr = curr.parentWidget() if hasattr(curr, "parentWidget") else None
+    return None
+
+
 def show_file_saved_bar(parent, title: str, message: str, file_path: str,
-                        open_label: str = "Open", duration: int = 5000):
+                        open_label: str | None = None, duration: int = 5000):
     """Show a success InfoBar with an 'Open' button that highlights the file in Explorer."""
+    if open_label is None:
+        tr = _resolve_tr(parent)
+        open_label = tr("common.open") if callable(tr) else "Open"
     bar = InfoBar.success(
         title,
         message,
@@ -108,11 +122,14 @@ def _show_table_copy_menu(table, pos):
         table._copy_context_row = index.row()
         table._copy_context_col = index.column()
 
+    tr = _resolve_tr(table)
+    label = (lambda key, fallback: tr(key) if callable(tr) else fallback)
+
     menu = QMenu(table)
-    copy_selection = menu.addAction("Copy Selection")
-    copy_cell = menu.addAction("Copy Cell")
-    copy_row = menu.addAction("Copy Row")
-    copy_column = menu.addAction("Copy Column")
+    copy_selection = menu.addAction(label("table.copy_selection", "Copy Selection"))
+    copy_cell = menu.addAction(label("table.copy_cell", "Copy Cell"))
+    copy_row = menu.addAction(label("table.copy_row", "Copy Row"))
+    copy_column = menu.addAction(label("table.copy_column", "Copy Column"))
 
     action = menu.exec(table.viewport().mapToGlobal(pos))
     if action == copy_selection:

@@ -38,6 +38,40 @@ its earnings analysis, goals, and manually recorded work.
 
 ## KROSS
 
+The workspace keeps source collection and uploading as separate actions. Filter
+Pimbo products or paste SKUs/URLs, collect locally, then review and select the
+packages and stages to upload. Collection controls stay beside the source inputs;
+the action column stacks below the review workspace in narrow windows.
+
+Search by name, SKU or URL, or filter by model and saved upload status. **Select
+shown**, **Unselect shown** and status selection affect visible rows. Hidden
+selections are retained, but Upload acts only on checked products currently shown.
+**Include codes** and **Exclude codes** match full SKUs or prefixes across the
+loaded packages, including their variant codes. **Clear list** removes only the
+displayed list; downloaded files are preserved. Source mode and chosen collection
+and upload stages are remembered when starting work.
+
+The progress strip shows live product/stage counts and elapsed time. **Open run
+report** shows the current or last upload's per-product stages, grouped failures,
+searchable/filterable log, collapsed technical details and Excel export. **Retry
+failed products** and **Run not-started products** use the original options and
+the normal KROSS pipeline; completed stages within a product are not skipped.
+Full upload logs and snapshots are saved in `upload-reports` beneath the chosen
+output folder. The Activity log can filter by level, product and text, copy matching
+entries or open the complete saved log. Collection logs are saved there as well.
+
+Specification pre-fill updates only **Modelis**, **Spalva**, **Lako užbaigimas**,
+**Ratų dydis**, and **Galimi rėmo dydžiai**, using the existing product name and
+Pimbo Variants. It preserves component specifications, including existing weight
+and pedal values. The separate **MagicAI specifications** stage fills remaining
+empty specifications from the collected KROSS source data.
+
+If description paste verification fails, select the failed KROSS product and
+choose **View description diff**. The report shows source and retained HTML side
+by side, summarises text/tag/attribute differences, and keeps both original HTML
+snapshots plus a text diff under the product's `description-diffs` folder. The
+report path is also stored in the upload result and shown in the run log.
+
 Collect KROSS source data or open a saved collection, select products and upload
 stages, then run the selected updates. The workflow records saved results and
 supports Excel export. Keep translation dictionaries available for KROSS source
@@ -347,8 +381,19 @@ Category replacement clicks the selected chips' × controls and chooses exact
 paths from the category search list. Attribute replacement uses each field's
 own dropdown, waits for React's replacement input and checks retained values.
 Description writing opens HugeRTE's **Source Code** dialog, enters the complete
-HTML and clicks its **Save** button; it verifies the full formatted HTML before
-translation or the separate product Save.
+HTML and clicks its **Save** button. It reads HugeRTE's exported content from the
+instance bound to the visible description iframe and verifies that normalized HTML
+before continuing. Plain span wrappers, source.alt attributes and ordinary HTML
+whitespace cleanup and a single NBSP filler in an otherwise empty div are ignored
+during comparison. Nonbreaking spaces inside content, meaningful tags, other attributes
+and preformatted whitespace remain significant. A mismatch blocks the description workflow and records the
+source, retained HTML, exact diff and change summary in a local report. The
+product Save remains a separate step.
+
+The exported content excludes editing-only video previews and resize handles and
+restores original media attributes. It never falls back to comparing raw editing
+DOM if the export API is not ready. Boolean media attributes such as allowfullscreen
+are compared by presence; changed video URLs or missing embeds still fail.
 
 Progress and templates are stored separately beside Excel in
 `<workbook-name>_model_copy/model-copy-checkpoint.json`. **Continue** skips
@@ -363,6 +408,42 @@ results to a separate Excel file with **Export results**. Excel sorting preserve
 the optional `Šaltinis` marks and their corresponding SKUs.
 
 ## Safe operation
+
+### Parallel KROSS browsers
+
+Choose **Browsers** (1–4) on the KROSS screen. The preference applies to filtered
+collection, pasted SKU/URL collection and uploads. PIMBO scanning uses the
+connected browser; KROSS searches and downloads then run across the selected
+windows. Each bicycle's variant codes are tried in order until the first match.
+Shared product identities, variant codes and package folders stay in one queue
+task. Extra upload windows sign in with the app's saved PIMBO credentials and
+use the browser type selected in Settings (Chrome, Firefox or Edge).
+
+Stop prevents new products from starting, lets active products finish and closes
+only extra windows. The connected app browser stays open. A window that cannot
+safely recover a failed upload stays open for review and stops further queued
+work. Table repair still verifies all replacement downloads before uploads begin.
+
+### Repair downloaded KROSS tables
+
+On the KROSS screen, choose the existing download folder and click **Repair all
+downloaded tables**. This includes every local package, including previously
+uploaded products and rows hidden by filters. It first redownloads legacy or
+invalid table pairs from their saved KROSS URLs. Both images must match the new
+capture record (`kross-tables.json`) before any PIMBO galleries are changed.
+If any download fails, no PIMBO table replacement starts. Retry the action to
+reuse verified downloads and retry the remaining failures.
+
+After all pairs pass, the run finds each PIMBO product by its variant SKU,
+removes its existing Size Tables and Geometry attachments, uploads the new
+images, and verifies the saved attachment URLs after reloading. The existing
+Draft-product restriction applies. Product photos, descriptions, specifications,
+translations, categories, brands and product families are not processed by this
+action. The ordinary selected table-upload stages also replace existing tables
+and require Save; old PNGs without a valid capture record cannot be uploaded.
+
+Stop during downloads prevents the upload pass. Stop during uploads finishes the
+current product and leaves the remaining products pending in the run report.
 
 - Let the active job finish or cancel it before starting another browser job.
 - Keep Pimbo open on the page requested by the workflow.

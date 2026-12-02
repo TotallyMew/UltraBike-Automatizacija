@@ -21,9 +21,9 @@ from PySide6.QtWidgets import QFileDialog, QHeaderView, QTableWidgetItem
 from qfluentwidgets import FluentIcon, InfoBar, InfoBarPosition, isDarkTheme
 
 from Config.Selectors import CastelliImageSelectors
-from GUI_Qt.screens.CastelliUrlGetterScreen import CastelliUrlGetterScreen
-from GUI_Qt.widgets import show_file_saved_bar
+from GUI_Qt.screens.BaseBrandUrlGetterScreen import BaseBrandUrlGetterScreen
 from GUI_Qt.styles.theme_config import get_status_text_color, get_text_color
+from GUI_Qt.widgets import show_file_saved_bar
 
 
 def sanitize_folder_name(name: str) -> str:
@@ -103,9 +103,16 @@ class CastelliImageDownloaderWorker(QThread):
         return str(product_dir), saved
 
     def _scrape_image_urls(self, page_url: str) -> list[str]:
-        response = requests.get(page_url, timeout=25, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36",
-        })
+        response = requests.get(
+            page_url,
+            timeout=25,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 Chrome/125 Safari/537.36"
+                ),
+            },
+        )
         response.raise_for_status()
 
         soup = BeautifulSoup(response.text, "html.parser")
@@ -125,9 +132,17 @@ class CastelliImageDownloaderWorker(QThread):
         return images
 
     def _download_file(self, url: str, target: Path):
-        response = requests.get(url, stream=True, timeout=30, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36",
-        })
+        response = requests.get(
+            url,
+            stream=True,
+            timeout=30,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 Chrome/125 Safari/537.36"
+                ),
+            },
+        )
         response.raise_for_status()
         with open(target, "wb") as handle:
             for chunk in response.iter_content(1024 * 64):
@@ -153,11 +168,23 @@ class CastelliImageDownloaderWorker(QThread):
         raise RuntimeError(f"Could not create unique filename for {path.name}")
 
 
-class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
-    def __init__(self, main_window):
+class CastelliImageDownloaderScreen(BaseBrandUrlGetterScreen):
+    SCREEN_NAME = "CastelliImageDownloaderScreen"
+
+    def __init__(self, main_window, *, embedded: bool = False):
         self._output_dir = ""
-        super().__init__(main_window)
+        super().__init__(main_window, embedded=embedded)
         self._worker: CastelliImageDownloaderWorker | None = None
+
+    def _configure_table_columns(self):
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self._table.setColumnWidth(1, 170)
+        self._table.setColumnWidth(3, 110)
 
     def _build_ui(self):
         super()._build_ui()
@@ -170,36 +197,41 @@ class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
         self._export_btn.clicked.connect(self._browse_output_folder)
         self._export_btn.setEnabled(True)
 
-        self._table.setColumnCount(5)
-        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self._table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self._table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self._table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self._table.setColumnWidth(1, 170)
-        self._table.setColumnWidth(3, 110)
-
     def retranslate_ui(self):
-        self._title.setText(self.tr("castelliimages.title"))
-        self._subtitle.setText(self.tr("castelliimages.subtitle"))
-        self._browse_btn.setText(self.tr("castelliimages.browse_excel"))
-        self._start_btn.setText(self.tr("castelliimages.start"))
-        self._export_btn.setText(self.tr("castelliimages.output"))
+        self._t = self.main.i18n.tr
+        if self._title is not None:
+            self._title.setText(self._t("castelliimages.title"))
+        if self._subtitle is not None:
+            self._subtitle.setText(self._t("castelliimages.subtitle"))
+        self._browse_btn.setText(self._t("castelliimages.browse_excel"))
+        if self._worker and self._worker.isRunning():
+            self._start_btn.setText(self._t("castelliimages.stop"))
+        else:
+            self._start_btn.setText(self._t("castelliimages.start"))
+        self._export_btn.setText(self._t("castelliimages.output"))
         self._table.setHorizontalHeaderLabels([
-            self.tr("castelliimages.col.index"),
-            self.tr("castelliimages.col.code"),
-            self.tr("castelliimages.col.url"),
-            self.tr("castelliimages.col.status"),
-            self.tr("castelliimages.col.folder"),
+            self._t("castelliimages.col.index"),
+            self._t("castelliimages.col.code"),
+            self._t("castelliimages.col.url"),
+            self._t("castelliimages.col.status"),
+            self._t("castelliimages.col.folder"),
         ])
         if not self._output_dir:
-            self._file_label.setText(self.tr("castelliimages.no_output"))
+            self._file_label.setText(self._t("castelliimages.no_output"))
+        self._drop_zone.tr = self._t
+        self._drop_zone.retranslate_ui()
 
     def _browse_output_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, self.tr("castelliimages.output_title"), "")
+        folder = QFileDialog.getExistingDirectory(
+            self, self._t("castelliimages.output_title"), ""
+        )
         if folder:
             self._output_dir = folder
-            file_part = os.path.basename(self._file_path) if self._file_path else self.tr("castelliimages.no_excel")
+            file_part = (
+                os.path.basename(self._file_path)
+                if self._file_path
+                else self._t("castelliimages.no_excel")
+            )
             self._file_label.setText(f"{file_part} -> {folder}")
             self._start_btn.setEnabled(bool(self._rows))
 
@@ -215,7 +247,11 @@ class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
                     continue
 
                 lower_values = {v.lower() for v in values}
-                if lower_values & {"code", "product code", "sku"} and lower_values & {"url", "link", "product url"}:
+                if lower_values & {"code", "product code", "sku"} and lower_values & {
+                    "url",
+                    "link",
+                    "product url",
+                }:
                     continue
 
                 url = next((v for v in values if v.lower().startswith(("http://", "https://"))), "")
@@ -228,8 +264,8 @@ class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
 
             if not rows:
                 InfoBar.warning(
-                    self.tr("common.error"),
-                    self.tr("castelliimages.no_rows"),
+                    self._t("common.error"),
+                    self._t("castelliimages.no_rows"),
                     parent=self,
                     position=InfoBarPosition.TOP,
                     duration=3000,
@@ -248,17 +284,17 @@ class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
                 self._table.setItem(idx, 0, QTableWidgetItem(str(idx + 1)))
                 self._table.setItem(idx, 1, QTableWidgetItem(row["code"]))
                 self._table.setItem(idx, 2, QTableWidgetItem(row["url"]))
-                status = QTableWidgetItem(self.tr("batchdesc.status.pending"))
+                status = QTableWidgetItem(self._t("batchdesc.status.pending"))
                 status.setForeground(QColor(get_text_color(isDarkTheme(), "secondary")))
                 self._table.setItem(idx, 3, status)
                 self._table.setItem(idx, 4, QTableWidgetItem(""))
 
             self._start_btn.setEnabled(bool(self._output_dir))
             self._drop_zone.setVisible(False)
-            self._progress_label.setText(self.tr("castelliimages.loaded", count=len(rows)))
+            self._progress_label.setText(self._t("castelliimages.loaded", count=len(rows)))
         except Exception as e:
             InfoBar.error(
-                self.tr("common.error"),
+                self._t("common.error"),
                 str(e),
                 parent=self,
                 position=InfoBarPosition.TOP,
@@ -276,8 +312,8 @@ class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
 
         if not self._output_dir:
             InfoBar.warning(
-                self.tr("common.error"),
-                self.tr("castelliimages.no_output_selected"),
+                self._t("common.error"),
+                self._t("castelliimages.no_output_selected"),
                 parent=self,
                 position=InfoBarPosition.TOP,
                 duration=3000,
@@ -285,12 +321,12 @@ class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
             return
 
         for idx in range(self._table.rowCount()):
-            status = QTableWidgetItem(self.tr("batchdesc.status.pending"))
+            status = QTableWidgetItem(self._t("batchdesc.status.pending"))
             status.setForeground(QColor(get_text_color(isDarkTheme(), "secondary")))
             self._table.setItem(idx, 3, status)
             self._table.setItem(idx, 4, QTableWidgetItem(""))
 
-        self._start_btn.setText(self.tr("castelliimages.stop"))
+        self._start_btn.setText(self._t("castelliimages.stop"))
         self._start_btn.setIcon(FluentIcon.CLOSE)
         self._browse_btn.setEnabled(False)
         self._export_btn.setEnabled(False)
@@ -324,23 +360,27 @@ class CastelliImageDownloaderScreen(CastelliUrlGetterScreen):
         self._table.scrollToItem(item)
 
     def _on_progress(self, current: int, total: int):
-        self._progress_label.setText(self.tr("castelliimages.progress", current=current, total=total))
+        self._progress_label.setText(
+            self._t("castelliimages.progress", current=current, total=total)
+        )
 
     def _on_done(self, ok_count: int, error_count: int):
-        self._start_btn.setText(self.tr("castelliimages.start"))
+        self._start_btn.setText(self._t("castelliimages.start"))
         self._start_btn.setIcon(FluentIcon.PLAY)
         self._start_btn.setEnabled(True)
         self._browse_btn.setEnabled(True)
         self._export_btn.setEnabled(True)
 
         total = ok_count + error_count
-        text = self.tr("castelliimages.done", done=ok_count, errors=error_count, total=total)
+        text = self._t("castelliimages.done", done=ok_count, errors=error_count, total=total)
         self._progress_label.setText(text)
         InfoBar.success(
-            self.tr("castelliimages.done_title"),
+            self._t("castelliimages.done_title"),
             text,
             parent=self,
             position=InfoBarPosition.TOP,
             duration=5000,
         )
-        show_file_saved_bar(self, self.tr("common.success"), self.tr("castelliimages.exported"), self._output_dir)
+        show_file_saved_bar(
+            self, self._t("common.success"), self._t("castelliimages.exported"), self._output_dir
+        )

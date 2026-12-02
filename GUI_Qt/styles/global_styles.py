@@ -45,7 +45,7 @@ def get_global_stylesheet():
             background-color: transparent;
             border: none;
         }}
-        CaptionLabel {{
+        CaptionLabel, QLabel[tone="secondary"], BodyLabel[tone="secondary"] {{
             color: {text_secondary};
         }}
 

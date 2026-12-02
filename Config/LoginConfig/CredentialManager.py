@@ -5,8 +5,17 @@ from Database.DatabaseManager import DatabaseManager
 class CredentialManager:
     def __init__(self, db_manager=None):
         # Database setup
+        self._owns_db = db_manager is None
         self.db = db_manager if db_manager else DatabaseManager()
         self.session_manager = SessionManager(self.db)
+
+    def close(self) -> None:
+        if self._owns_db and getattr(self, "db", None) is not None:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            self._owns_db = False
 
     # --- Admin credentials (encrypted with master password) ---
 

@@ -235,9 +235,8 @@ class _LookupQueue:
             return rows
 
     def work(self, number):
-        from .service import OrbeaAutomationService
         from .website import OrbeaWebsiteClient
-        child = OrbeaAutomationService(None, image_driver_factory=self.service.image_driver_factory,
+        child = type(self.service)(None, image_driver_factory=self.service.image_driver_factory,
             website_client_factory=self.service.website_client_factory)
         child._public_profile_slot = number
         child._public_driver_claim = self.claim_resource

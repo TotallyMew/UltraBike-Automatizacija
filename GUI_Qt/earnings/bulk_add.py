@@ -121,7 +121,8 @@ class BulkEarningAddDialog(QDialog):
         self.products.textChanged.connect(self._update_preview)
         self.type.currentIndexChanged.connect(self._update_preview)
         self.allow_duplicates.toggled.connect(self._update_preview)
-        qconfig.themeChangedFinished.connect(self._apply_theme)
+        from GUI_Qt.widgets.workspace import connect_signal
+        connect_signal(qconfig.themeChangedFinished, self, self._apply_theme)
         self._apply_theme()
         self._update_preview()
 

@@ -27,11 +27,11 @@ from .models import (
 from .pimbo import PimboBrowserClient
 from .report import write_image_manifest, write_report
 from .utils import canonicalize_url, image_folder_name, relative_or_absolute, image_source_key
+from tools.pimbo_lock import PIMBO_AUTOMATION_LOCK, pimbo_driver_lock
 
 
 ProgressCallback = Callable[[RunProgress], None]
 LogCallback = Callable[[str], None]
-PIMBO_AUTOMATION_LOCK = threading.Lock()
 
 
 class _ProgressReporter:
@@ -1028,8 +1028,9 @@ class OrbeaAutomationService:
             token = self._cancellation
         else:
             self._cancellation = CancellationToken()
-        if not PIMBO_AUTOMATION_LOCK.acquire(blocking=False):
-            raise RuntimeError("Another Orbea Pimbo scan is already running")
+        driver_lock = pimbo_driver_lock(self.pimbo_driver)
+        if not driver_lock.acquire(blocking=False):
+            raise RuntimeError("Another PIMBO automation run is already using this browser")
 
         checkpoint: RunCheckpoint | None = None
         reporter: _ProgressReporter | None = None
@@ -1231,7 +1232,7 @@ class OrbeaAutomationService:
                     if run_log is not None:
                         run_log.close()
                 finally:
-                    PIMBO_AUTOMATION_LOCK.release()
+                    driver_lock.release()
 
         if failure is not None and checkpoint is None:
             raise failure

@@ -4,6 +4,87 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from tools.orbea_table_image_downloader import (
+    AVAILABILITY_PROBE_VERSION,
+    GEOMETRY_CAPTURE_VERSION,
+)
+from tools.pimbo_automation.checkpoint import atomic_write_json, utc_now
+from tools.pimbo_automation.workflow import normalize_sku
+from .constants import (
+    DESCRIPTION_CAPTURE_VERSION,
+    PHOTOS_CAPTURE_VERSION,
+    SPECIFICATIONS_CAPTURE_VERSION,
+)
+
+
+def stage_complete(stage: str, prior: dict, run_dir: Path) -> bool:
+    versions = {
+        "description": DESCRIPTION_CAPTURE_VERSION,
+        "specifications": SPECIFICATIONS_CAPTURE_VERSION,
+        "photos": PHOTOS_CAPTURE_VERSION,
+    }
+    if stage in versions and prior.get("capture_version") != versions[stage]:
+        return False
+    if prior.get("status") == "not_available":
+        return True
+    if stage == "tables" and (
+        prior.get("geometry_capture_version") != GEOMETRY_CAPTURE_VERSION
+        or prior.get("availability_probe_version") != AVAILABILITY_PROBE_VERSION
+    ):
+        return False
+    files = prior.get("files", [])
+    return bool(
+        prior.get("status") == "downloaded"
+        and files
+        and all((Path(run_dir) / path).is_file() for path in files)
+    )
+
+
+def read_upload_result_record(folder: Path | str, *, sku: str, product_id: str = "") -> dict | None:
+    path = Path(folder) / "orbea-upload-result.json"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8-sig"))
+        preparation = record["preparation"]
+        if any(
+            not isinstance(record.get(key, []), list)
+            or not all(isinstance(stage, str) for stage in record.get(key, []))
+            for key in ("selected_stages", "completed_stages")
+        ):
+            return None
+        if normalize_sku(preparation.get("product_code")) != normalize_sku(sku):
+            return None
+        if product_id and preparation.get("product_id") != product_id:
+            return None
+        return record
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def invalidate_saved_photo_upload(folder, *, sku, product_id):
+    """Keep upload history, but require refreshed source photos to be uploaded again."""
+    record = read_upload_result_record(folder, sku=str(sku), product_id=str(product_id or ""))
+    if record and set(record.get("completed_stages", [])) & {"product_photos", "photo_order"}:
+        record["completed_stages"] = [
+            stage
+            for stage in record["completed_stages"]
+            if stage not in {"product_photos", "photo_order"}
+        ]
+        record["source_photos_refreshed_at"] = utc_now()
+        atomic_write_json(Path(folder) / "orbea-upload-result.json", record)
+
+
+def invalidate_saved_table_upload(folder, *, sku, product_id):
+    """A refreshed package has new attachments that must be uploaded again."""
+    record = read_upload_result_record(folder, sku=str(sku), product_id=str(product_id or ""))
+    if record and set(record.get("completed_stages", [])) & {"geometry", "size_tables"}:
+        record["completed_stages"] = [
+            stage
+            for stage in record["completed_stages"]
+            if stage not in {"geometry", "size_tables"}
+        ]
+        record["source_tables_refreshed_at"] = utc_now()
+        atomic_write_json(Path(folder) / "orbea-upload-result.json", record)
+
 
 def is_table_image(path: Path) -> bool:
     name = path.name.casefold()

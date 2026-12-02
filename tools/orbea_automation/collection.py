@@ -10,7 +10,13 @@ from .photo_packages import PHOTOS_CAPTURE_VERSION, collect_colour_photos, packa
 from .checkpoint import atomic_write_json, utc_now
 from .features import DESCRIPTION_CAPTURE_VERSION
 from .image_store import link_image
-from .table_packages import geometry_layout_outdated, is_table_image, prune_obsolete_tables
+from .table_packages import (
+    geometry_layout_outdated,
+    invalidate_saved_table_upload,
+    is_table_image,
+    prune_obsolete_tables,
+    stage_complete,
+)
 from .models import RunCancelled
 from .utils import canonicalize_url, relative_or_absolute, product_source_key, image_source_key
 from .website import SPECIFICATIONS_CAPTURE_VERSION, product_matches
@@ -34,20 +40,6 @@ def fetch_row_product(website, row):
 def selected_downloads(config):
     return {"description": config.download_description, "specifications": config.download_specifications,
             "photos": config.download_product_photos, "tables": config.download_images}
-
-
-def stage_complete(stage, prior, run_dir):
-    versions = {"description": DESCRIPTION_CAPTURE_VERSION, "specifications": SPECIFICATIONS_CAPTURE_VERSION, "photos": PHOTOS_CAPTURE_VERSION}
-    if stage in versions and prior.get("capture_version") != versions[stage]:
-        return False
-    if prior.get("status") == "not_available":
-        return True
-    if stage == "tables" and (prior.get("geometry_capture_version") != GEOMETRY_CAPTURE_VERSION
-                              or prior.get("availability_probe_version") != AVAILABILITY_PROBE_VERSION):
-        return False
-    files = prior.get("files", [])
-    return bool(prior.get("status") == "downloaded" and files and
-                all((Path(run_dir) / path).is_file() for path in files))
 
 
 def missing_downloads(row, config, run_dir):
@@ -180,7 +172,6 @@ def collect_packages(service, website, config, checkpoint, reporter, token, log,
                     if not files:
                         status = "not_available"
                     cleanup_errors = prune_obsolete_tables(folder, files)
-                    from .upload import invalidate_saved_table_upload
                     invalidate_saved_table_upload(folder, sku=row["sku"], product_id=row.get("product_id"))
                     if cleanup_errors:
                         note = " | ".join(filter(None, (note, *cleanup_errors)))

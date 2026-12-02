@@ -42,8 +42,8 @@ class ProductNameGetterWorker(CodeGetterWorker):
 
 
 class ProductNameGetterScreen(CodeGetterScreen):
-    def __init__(self, main_window):
-        super().__init__(main_window)
+    def __init__(self, main_window, *, embedded: bool = False):
+        super().__init__(main_window, embedded=embedded)
         self._worker: ProductNameGetterWorker | None = None
 
     @staticmethod
@@ -89,17 +89,23 @@ class ProductNameGetterScreen(CodeGetterScreen):
         self._table.setColumnWidth(2, 180)
 
     def retranslate_ui(self):
-        self._title.setText(self.tr("productnamegetter.title"))
-        self._subtitle.setText(self.tr("productnamegetter.subtitle"))
-        self._start_btn.setText(self.tr("productnamegetter.start"))
-        self._export_btn.setText(self.tr("productnamegetter.export"))
-        self._status_label.setText(self.tr("productnamegetter.ready"))
+        self._t = self.main.i18n.tr
+        if self._title is not None:
+            self._title.setText(self._t("productnamegetter.title"))
+        if self._subtitle is not None:
+            self._subtitle.setText(self._t("productnamegetter.subtitle"))
+        if self._worker and self._worker.isRunning():
+            self._start_btn.setText(self._t("productnamegetter.stop"))
+        else:
+            self._start_btn.setText(self._t("productnamegetter.start"))
+        self._export_btn.setText(self._t("productnamegetter.export"))
+        self._status_label.setText(self._t("productnamegetter.ready"))
         self._table.setHorizontalHeaderLabels([
-            self.tr("productnamegetter.col.index"),
-            self.tr("productnamegetter.col.name"),
-            self.tr("productnamegetter.col.code"),
-            self.tr("productnamegetter.col.page"),
-            self.tr("productnamegetter.col.status"),
+            self._t("productnamegetter.col.index"),
+            self._t("productnamegetter.col.name"),
+            self._t("productnamegetter.col.code"),
+            self._t("productnamegetter.col.page"),
+            self._t("productnamegetter.col.status"),
         ])
 
     def _on_start_stop(self):
@@ -111,8 +117,8 @@ class ProductNameGetterScreen(CodeGetterScreen):
         driver = getattr(self.main, "driver", None)
         if driver is None:
             InfoBar.warning(
-                self.tr("common.error"),
-                self.tr("batchdesc.no_session"),
+                self._t("common.error"),
+                self._t("batchdesc.no_session"),
                 parent=self,
                 position=InfoBarPosition.TOP,
                 duration=3000,
@@ -121,9 +127,9 @@ class ProductNameGetterScreen(CodeGetterScreen):
 
         self._table.setRowCount(0)
         self._export_btn.setEnabled(False)
-        self._start_btn.setText(self.tr("productnamegetter.stop"))
+        self._start_btn.setText(self._t("productnamegetter.stop"))
         self._start_btn.setIcon(FluentIcon.CLOSE)
-        self._status_label.setText(self.tr("productnamegetter.running"))
+        self._status_label.setText(self._t("productnamegetter.running"))
 
         self._worker = ProductNameGetterWorker(driver)
         self._worker.row_found.connect(self._on_row_found)
@@ -138,17 +144,17 @@ class ProductNameGetterScreen(CodeGetterScreen):
 
     def _on_progress(self, current: int, label: str):
         self._progress_label.setText(
-            self.tr("productnamegetter.progress", current=current, label=label)
+            self._t("productnamegetter.progress", current=current, label=label)
         )
 
     def _on_done(self, found: int, errors: int):
-        self._start_btn.setText(self.tr("productnamegetter.start"))
+        self._start_btn.setText(self._t("productnamegetter.start"))
         self._start_btn.setIcon(FluentIcon.PLAY)
         self._start_btn.setEnabled(True)
         self._export_btn.setEnabled(self._table.rowCount() > 0)
 
         total = found + errors
-        done_text = self.tr(
+        done_text = self._t(
             "productnamegetter.done",
             found=found,
             errors=errors,
@@ -158,7 +164,7 @@ class ProductNameGetterScreen(CodeGetterScreen):
         self._progress_label.setText(done_text)
 
         InfoBar.success(
-            self.tr("productnamegetter.done_title"),
+            self._t("productnamegetter.done_title"),
             done_text,
             parent=self,
             position=InfoBarPosition.TOP,
@@ -171,7 +177,7 @@ class ProductNameGetterScreen(CodeGetterScreen):
 
         path, _ = QFileDialog.getSaveFileName(
             self,
-            self.tr("productnamegetter.export"),
+            self._t("productnamegetter.export"),
             f"product_names_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
             "Excel files (*.xlsx)",
         )
@@ -256,13 +262,13 @@ class ProductNameGetterScreen(CodeGetterScreen):
             wb.save(path)
             show_file_saved_bar(
                 self,
-                self.tr("common.success"),
-                self.tr("productnamegetter.exported"),
+                self._t("common.success"),
+                self._t("productnamegetter.exported"),
                 path,
             )
         except Exception as e:
             InfoBar.error(
-                self.tr("common.error"),
+                self._t("common.error"),
                 str(e),
                 parent=self,
                 position=InfoBarPosition.TOP,

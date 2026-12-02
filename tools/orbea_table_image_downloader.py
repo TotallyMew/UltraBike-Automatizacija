@@ -14,6 +14,7 @@ import argparse
 import csv
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,7 +22,6 @@ import struct
 import sys
 import time
 import unicodedata
-import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,7 +29,8 @@ from itertools import product
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote, urlsplit, urlunsplit
-from xml.etree import ElementTree as ET
+
+logger = logging.getLogger(__name__)
 
 if __package__:
     from .orbea_geometry_capture import capture_styled_geometry
@@ -87,104 +88,38 @@ def column_index(cell_reference: str) -> int:
     return max(result - 1, 0)
 
 
-def _shared_strings(archive: zipfile.ZipFile) -> list[str]:
-    path = "xl/sharedStrings.xml"
-    if path not in archive.namelist():
-        return []
-    namespace = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-    root = ET.fromstring(archive.read(path))
-    return [
-        "".join(node.text or "" for node in item.findall(".//x:t", namespace))
-        for item in root.findall("x:si", namespace)
-    ]
-
-
-def _sheet_xml_path(archive: zipfile.ZipFile, sheet_name: str) -> str:
-    main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-    package_rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
-
-    workbook = ET.fromstring(archive.read("xl/workbook.xml"))
-    relationship_id = None
-    available: list[str] = []
-    for sheet in workbook.findall(f".//{{{main_ns}}}sheet"):
-        name = sheet.get("name", "")
-        available.append(name)
-        if name.casefold() == sheet_name.casefold():
-            relationship_id = sheet.get(f"{{{rel_ns}}}id")
-            break
-    if not relationship_id:
-        names = ", ".join(repr(name) for name in available)
-        raise ValueError(f"Worksheet {sheet_name!r} was not found. Available: {names}")
-
-    relationships = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
-    target = None
-    for relationship in relationships.findall(f"{{{package_rel_ns}}}Relationship"):
-        if relationship.get("Id") == relationship_id:
-            target = relationship.get("Target")
-            break
-    if not target:
-        raise ValueError(f"Worksheet relationship for {sheet_name!r} was not found")
-
-    target = target.replace("\\", "/").lstrip("/")
-    if not target.startswith("xl/"):
-        target = f"xl/{target}"
-    parts: list[str] = []
-    for part in target.split("/"):
-        if part in {"", "."}:
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-        else:
-            parts.append(part)
-    return "/".join(parts)
-
-
 def read_xlsx_rows(path: Path, sheet_name: str) -> list[list[Any]]:
-    """Read one worksheet without opening or modifying Excel."""
+    """Read one worksheet via openpyxl without opening or modifying Excel."""
+    from openpyxl import load_workbook
 
-    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-    with zipfile.ZipFile(path) as archive:
-        shared = _shared_strings(archive)
-        sheet_path = _sheet_xml_path(archive, sheet_name)
-        root = ET.fromstring(archive.read(sheet_path))
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        matched_name = next(
+            (name for name in workbook.sheetnames if name.casefold() == sheet_name.casefold()),
+            None,
+        )
+        if matched_name is None:
+            names = ", ".join(repr(name) for name in workbook.sheetnames)
+            raise ValueError(f"Worksheet {sheet_name!r} was not found. Available: {names}")
 
-    rows: list[list[Any]] = []
-    for row_node in root.findall(f".//{{{namespace}}}sheetData/{{{namespace}}}row"):
-        values: dict[int, Any] = {}
-        for cell in row_node.findall(f"{{{namespace}}}c"):
-            index = column_index(cell.get("r", "A1"))
-            cell_type = cell.get("t")
-            value_node = cell.find(f"{{{namespace}}}v")
-            inline_node = cell.find(f"{{{namespace}}}is")
-            value: Any = None
-
-            if cell_type == "inlineStr" and inline_node is not None:
-                value = "".join(
-                    node.text or ""
-                    for node in inline_node.findall(f".//{{{namespace}}}t")
-                )
-            elif value_node is not None:
-                raw = value_node.text or ""
-                if cell_type == "s":
-                    value = shared[int(raw)] if raw else ""
-                elif cell_type == "b":
-                    value = raw == "1"
-                elif cell_type in {"str", "e"}:
-                    value = raw
-                else:
-                    try:
-                        number = float(raw)
-                        value = int(number) if number.is_integer() else number
-                    except ValueError:
-                        value = raw
-            values[index] = value
-
-        if values:
-            width = max(values) + 1
-            rows.append([values.get(index) for index in range(width)])
-    return rows
+        sheet = workbook[matched_name]
+        rows: list[list[Any]] = []
+        for raw_row in sheet.iter_rows(values_only=True):
+            values = list(raw_row)
+            while values and values[-1] is None:
+                values.pop()
+            if not values:
+                continue
+            normalized = [
+                int(cell)
+                if isinstance(cell, float) and cell.is_integer()
+                else cell
+                for cell in values
+            ]
+            rows.append(normalized)
+        return rows
+    finally:
+        workbook.close()
 
 
 @dataclass(frozen=True)
@@ -829,8 +764,8 @@ def capture_geometry_configurations(driver, table, destination, selectors, timeo
                 variant["error"] = concise_error(error)
                 try:
                     table = wait_for_geometry_table(driver, timeout)
-                except Exception:
-                    pass
+                except Exception as refresh_error:
+                    logger.debug("Could not re-acquire geometry table after error: %s", refresh_error)
         variants.append(variant)
     if primary_path is None:
         raise RuntimeError("No geometry configuration could be captured: " + "; ".join(f"{v['label']}: {v['error']}" for v in variants))
@@ -1049,8 +984,8 @@ def wait_for_fonts(driver) -> None:
             ]).then(() => done());
             """
         )
-    except Exception:
-        pass
+    except Exception as error:
+        logger.debug("Ignoring font-readiness check error: %s", error)
 
 
 def screenshot_element(driver, element, destination: Path) -> tuple[int, int]:
@@ -1085,7 +1020,7 @@ def screenshot_element(driver, element, destination: Path) -> tuple[int, int]:
                 canvas.paste(source.convert("RGB"), (IMAGE_PADDING, IMAGE_PADDING))
             canvas.save(temporary, "PNG", optimize=True)
     except ImportError:
-        pass
+        logger.debug("Pillow unavailable; skipping screenshot border padding")
 
     dimensions = png_dimensions(temporary)
     if not dimensions:
@@ -1118,12 +1053,12 @@ def close_table_dialog(driver, table) -> None:
                 dialog,
             )
             return
-        except Exception:
-            pass
+        except Exception as error:
+            logger.debug("Could not close table dialog via DOM close(): %s", error)
     try:
         driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
-    except Exception:
-        pass
+    except Exception as error:
+        logger.debug("Could not close table dialog via Escape key: %s", error)
 
 
 def dismiss_open_table_dialogs(driver) -> None:
@@ -1142,8 +1077,8 @@ def dismiss_open_table_dialogs(driver) -> None:
             }
             """
         )
-    except Exception:
-        pass
+    except Exception as error:
+        logger.debug("Best-effort dismissal of open table dialogs failed: %s", error)
 
 
 def force_size_guide_to_cm(driver, table, timeout: float) -> None:
@@ -1274,8 +1209,8 @@ def capture_geometry(
                     variant["error"] = concise_error(error)
                     try:
                         table = wait_for_geometry_table(driver, 1.0)
-                    except Exception:
-                        pass
+                    except Exception as refresh_error:
+                        logger.debug("Could not refresh size-specific geometry table: %s", refresh_error)
                     if attempt == 0:
                         time.sleep(0.25)
             variants.append(variant)
@@ -1882,8 +1817,8 @@ def safely_quit(driver) -> None:
         return
     try:
         driver.quit()
-    except Exception:
-        pass
+    except Exception as error:
+        logger.debug("Ignoring WebDriver quit error during cleanup: %s", error)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

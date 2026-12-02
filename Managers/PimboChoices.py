@@ -175,13 +175,51 @@ return null;
 
 class PimboChoiceMixin:
     @staticmethod
-    def normalize_description_html(value):
-        from bs4 import BeautifulSoup
+    def normalize_description_html(value, *, editor_cleanup=False):
+        """Normalize serialization, optionally accepting measured HugeRTE cleanup.
+
+        The comparison ignores unstyled spans, source.alt, and normal HTML text
+        whitespace, and the editor's filler in an otherwise empty div. Formatting
+        tags, other attributes and preformatted whitespace remain significant.
+        Diagnostics use the stricter default to show all edits.
+        """
+        from bs4 import BeautifulSoup, Comment
         soup = BeautifulSoup(value or "", "html.parser")
         for node in soup.find_all(True):
             for key in list(node.attrs):
                 if key.startswith("data-mce-"):
                     del node.attrs[key]
+            if editor_cleanup:
+                if node.name == "source":
+                    node.attrs.pop("alt", None)
+                # The serializer can emit a boolean media attribute as either
+                # an empty string or its name. Presence carries its meaning.
+                for key in ("allowfullscreen", "autoplay", "controls", "loop", "muted", "playsinline"):
+                    if key in node.attrs:
+                        node.attrs[key] = ""
+                if node.name == "span" and not node.attrs:
+                    node.unwrap()
+        if editor_cleanup:
+            # Merge text split by removed spans before normalizing whitespace,
+            # so spaces inside a sentence cannot disappear from the comparison.
+            soup.smooth()
+            for text in soup.find_all(string=True):
+                if isinstance(text, Comment):
+                    continue
+                preserve = any(parent.name in {"pre", "code", "textarea", "script", "style"}
+                    or re.search(r"(?:^|;)\s*white-space\s*:\s*(?:pre(?:-wrap|-line)?|break-spaces)\b",
+                                 str(parent.get("style", "")), re.I)
+                    for parent in text.parents)
+                if not preserve:
+                    normalized = re.sub(r"[ \t\r\n\f]+", " ", str(text)).strip(" \t\r\n\f")
+                    # HugeRTE inserts an NBSP into an empty div so it remains
+                    # editable. Only accept that exact, otherwise empty block;
+                    # NBSPs within content and preformatted text still matter.
+                    if (text.parent.name == "div" and len(text.parent.contents) == 1
+                            and normalized == "\xa0"):
+                        normalized = ""
+                    text.replace_with(normalized)
+            return soup.decode().strip()
         return re.sub(r">\s+<", "><", soup.decode()).strip()
 
     def _attribute_rows(self):

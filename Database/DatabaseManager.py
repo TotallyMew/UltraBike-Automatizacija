@@ -1,7 +1,135 @@
-﻿import sqlite3
+import sqlite3
 from pathlib import Path
 import threading
 from datetime import datetime, timezone
+
+
+class _LockedCursorProxy:
+    """Serialize all SQLite cursor operations through the database RLock."""
+
+    def __init__(self, raw_cursor: sqlite3.Cursor, lock: threading.RLock):
+        self._raw = raw_cursor
+        self._lock = lock
+
+    def execute(self, sql, parameters=()):
+        with self._lock:
+            self._raw.execute(sql, parameters)
+            return self
+
+    def executemany(self, sql, seq_of_parameters):
+        with self._lock:
+            self._raw.executemany(sql, seq_of_parameters)
+            return self
+
+    def executescript(self, sql_script):
+        with self._lock:
+            self._raw.executescript(sql_script)
+            return self
+
+    def fetchone(self):
+        with self._lock:
+            return self._raw.fetchone()
+
+    def fetchmany(self, size=None):
+        with self._lock:
+            if size is None:
+                return self._raw.fetchmany()
+            return self._raw.fetchmany(size)
+
+    def fetchall(self):
+        with self._lock:
+            return self._raw.fetchall()
+
+    def close(self):
+        with self._lock:
+            return self._raw.close()
+
+    def __iter__(self):
+        with self._lock:
+            rows = self._raw.fetchall()
+        return iter(rows)
+
+    def __getattr__(self, name):
+        with self._lock:
+            return getattr(self._raw, name)
+
+
+class _LockedConnectionProxy:
+    """Thread-safe proxy around a single shared sqlite3.Connection."""
+
+    def __init__(self, raw_conn: sqlite3.Connection, lock: threading.RLock):
+        self._raw = raw_conn
+        self._lock = lock
+
+    @property
+    def raw_connection(self) -> sqlite3.Connection:
+        return self._raw
+
+    @property
+    def row_factory(self):
+        with self._lock:
+            return self._raw.row_factory
+
+    @row_factory.setter
+    def row_factory(self, value):
+        with self._lock:
+            self._raw.row_factory = value
+
+    def __enter__(self):
+        self._lock.acquire()
+        try:
+            self._raw.__enter__()
+            return self
+        except Exception:
+            self._lock.release()
+            raise
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return self._raw.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._lock.release()
+
+    def cursor(self, *args, **kwargs) -> _LockedCursorProxy:
+        with self._lock:
+            return _LockedCursorProxy(self._raw.cursor(*args, **kwargs), self._lock)
+
+    def execute(self, sql, parameters=()) -> _LockedCursorProxy:
+        with self._lock:
+            return _LockedCursorProxy(self._raw.execute(sql, parameters), self._lock)
+
+    def executemany(self, sql, seq_of_parameters) -> _LockedCursorProxy:
+        with self._lock:
+            return _LockedCursorProxy(self._raw.executemany(sql, seq_of_parameters), self._lock)
+
+    def executescript(self, sql_script) -> _LockedCursorProxy:
+        with self._lock:
+            return _LockedCursorProxy(self._raw.executescript(sql_script), self._lock)
+
+    def commit(self):
+        with self._lock:
+            return self._raw.commit()
+
+    def rollback(self):
+        with self._lock:
+            return self._raw.rollback()
+
+    def close(self):
+        with self._lock:
+            return self._raw.close()
+
+    def backup(self, target, *args, **kwargs):
+        raw_target = getattr(target, "_raw", target)
+        with self._lock:
+            return self._raw.backup(raw_target, *args, **kwargs)
+
+    def interrupt(self):
+        return self._raw.interrupt()
+
+    def __getattr__(self, name):
+        with self._lock:
+            return getattr(self._raw, name)
+
 
 class DatabaseManager:
     """Manages SQLite database connection and schema"""
@@ -15,27 +143,35 @@ class DatabaseManager:
 
         self.db_path = str(Path(db_path))
         self.write_lock = threading.RLock()
+        self._raw_conn = None
         self.conn = None
         self._connect()
         self._initialize_schema()
     
     def _connect(self):
         """Connect to SQLite database"""
-        # Use a timeout to reduce transient "database is locked" errors.
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        # Better concurrent behavior for background workers (best-effort).
-        try:
-            self.conn.execute("PRAGMA busy_timeout = 5000")
-        except Exception:
-            pass
-        try:
-            # WAL is safe for file-backed DBs; ignore if unsupported.
-            self.conn.execute("PRAGMA journal_mode = WAL")
-            self.conn.execute("PRAGMA synchronous = NORMAL")
-        except Exception:
-            pass
-        self.conn.row_factory = sqlite3.Row
+        with self.write_lock:
+            # Use a timeout to reduce transient "database is locked" errors.
+            raw = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
+            raw.execute("PRAGMA foreign_keys = ON")
+            # Keep SQLite busy_timeout consistent with connect(timeout=30.0).
+            try:
+                raw.execute("PRAGMA busy_timeout = 30000")
+            except sqlite3.Error:
+                pass
+            try:
+                # WAL is safe for file-backed DBs; ignore if unsupported.
+                raw.execute("PRAGMA journal_mode = WAL")
+                raw.execute("PRAGMA synchronous = NORMAL")
+            except sqlite3.Error:
+                pass
+            raw.row_factory = sqlite3.Row
+            self._raw_conn = raw
+            self.conn = _LockedConnectionProxy(raw, self.write_lock)
+
+    def transaction(self):
+        """Return a locked transaction context manager."""
+        return self.conn
     
     def _initialize_schema(self):
         """Initialize database schema (silently if already exists)"""
@@ -449,9 +585,11 @@ class DatabaseManager:
     
     def close(self):
         """Close database connection"""
-        if self.conn:
-            self.conn.close()
-            self.conn = None
+        with self.write_lock:
+            if self.conn is not None:
+                self.conn.close()
+                self.conn = None
+                self._raw_conn = None
 
     def _validate_identifier(self, identifier: str, identifier_type: str = "identifier") -> None:
         """Validate SQL identifier to prevent SQL injection.
@@ -504,7 +642,14 @@ class DatabaseManager:
                 f"Invalid {identifier_type} name '{identifier}': cannot use SQL keywords"
             )
 
-    def _ensure_column(self, table_name: str, column_name: str, column_type: str) -> None:
+    def _ensure_column(
+        self,
+        table_name: str,
+        column_name: str,
+        column_type: str,
+        *,
+        commit: bool = False,
+    ) -> None:
         """Add a missing column if needed.
 
         SQLite doesn't support IF NOT EXISTS for ALTER TABLE ADD COLUMN, so we
@@ -517,6 +662,7 @@ class DatabaseManager:
             table_name: Name of the table (must be in ALLOWED_TABLES whitelist)
             column_name: Name of the column to add (must be alphanumeric + underscore)
             column_type: SQL type for the column (must be alphanumeric + underscore + spaces)
+            commit: Commit immediately when called outside an explicit transaction.
 
         Raises:
             ValueError: If any identifier contains unsafe characters
@@ -533,11 +679,13 @@ class DatabaseManager:
                 f"only alphanumeric characters, underscores, spaces, and quotes are allowed"
             )
 
-        cur = self.conn.cursor()
-        # Safe to use f-strings now that we've validated the identifiers
-        cols = cur.execute(f"PRAGMA table_info({table_name})").fetchall()
-        existing = {c[1] for c in cols}  # name is index 1
-        if column_name in existing:
-            return
-        cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
-        self.conn.commit()
+        with self.write_lock:
+            cur = self.conn.cursor()
+            # Safe to use f-strings now that we've validated the identifiers
+            cols = cur.execute(f"PRAGMA table_info({table_name})").fetchall()
+            existing = {c[1] for c in cols}  # name is index 1
+            if column_name in existing:
+                return
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+            if commit:
+                self.conn.commit()

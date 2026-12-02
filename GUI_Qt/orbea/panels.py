@@ -265,9 +265,7 @@ class SourcePanel(_WorkflowPanel):
         screen._config_widgets.append(self.browsers.combo)
         screen._downloads_hint = CaptionLabel("")
         screen._downloads_hint.setWordWrap(True)
-        screen._downloads_hint.setStyleSheet(
-            f"color: {get_text_color(isDarkTheme(), 'secondary')};"
-        )
+        screen._downloads_hint.setProperty("tone", "secondary")
         layout.addWidget(screen._downloads_hint)
 
         screen._config_widgets.extend([
@@ -290,7 +288,7 @@ class FilterPanel(_WorkflowPanel):
         screen._filters_title = BodyLabel("")
         screen._filters_title.setStyleSheet("font-size: 15px; font-weight: 600;")
         screen._filter_state_label = CaptionLabel("")
-        screen._filter_state_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        screen._filter_state_label.setProperty("tone", "secondary")
         screen._refresh_btn = PushButton(FluentIcon.SYNC, "")
         screen._refresh_btn.clicked.connect(screen.refresh_filter_options)
         top.addWidget(screen._filters_title)
@@ -436,7 +434,7 @@ class ProgressPanel(_WorkflowPanel):
         screen._stage_label = BodyLabel("")
         screen._stage_label.setStyleSheet("font-size: 15px; font-weight: 600;")
         screen._eta_label = CaptionLabel("")
-        screen._eta_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        screen._eta_label.setProperty("tone", "secondary")
         screen._progress_stop_btn = PushButton("")
         screen._progress_stop_btn.setObjectName("orbeaDangerAction")
         screen._progress_stop_btn.setMinimumSize(100, 36)
@@ -452,7 +450,7 @@ class ProgressPanel(_WorkflowPanel):
         layout.addWidget(screen._progress)
         screen._progress_label = CaptionLabel("")
         screen._progress_label.setWordWrap(True)
-        screen._progress_label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+        screen._progress_label.setProperty("tone", "secondary")
         layout.addWidget(screen._progress_label)
 
         stats = QGridLayout()
@@ -468,7 +466,7 @@ class ProgressPanel(_WorkflowPanel):
             stat_layout.setSpacing(2)
             label = CaptionLabel("")
             label.setWordWrap(True)
-            label.setStyleSheet(f"color: {get_text_color(isDarkTheme(), 'secondary')};")
+            label.setProperty("tone", "secondary")
             value = BodyLabel("0")
             value.setStyleSheet("font-size: 20px; font-weight: 600;")
             stat_layout.addWidget(label)
